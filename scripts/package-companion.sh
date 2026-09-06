@@ -33,13 +33,63 @@ WEB_PUBLIC="${WEB_PUBLIC:-$HOME/Documents/webcontainer-project/webcontainer-ide/
 
 echo "==> 1/4  Freeze Python engine (PyInstaller)"
 PY="$ENGINE/.venv/bin/python"
-"$PY" -m PyInstaller --noconfirm --clean --onefile \
+test "$(uname -m)" = arm64 || { echo "Build the Mac Companion on Apple Silicon." >&2; exit 1; }
+TOOLS="$ENGINE/simulator/tools"
+mkdir -p "$TOOLS"
+# Ship a signed capture helper and XcodeGen. idb_companion's version-dependent
+# frameworks stay user-installed; the setup UI detects and explains that step.
+xcrun clang++ -std=c++17 -fobjc-arc "$ENGINE/simulator/native/framebuffer.mm" \
+  -o "$TOOLS/framebuffer-capturer" -mmacosx-version-min=14.0 \
+  -framework Foundation -framework CoreMedia -framework CoreVideo \
+  -framework VideoToolbox -framework IOSurface -framework CoreImage \
+  -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
+install -m 755 "$(command -v xcodegen)" "$TOOLS/xcodegen"
+PRESETS="$($PY - "$(command -v xcodegen)" <<'PY'
+from pathlib import Path
+import sys
+binary = Path(sys.argv[1]).resolve()
+for candidate in (binary.parent / 'SettingPresets', binary.parent.parent / 'share/xcodegen/SettingPresets'):
+    if (candidate / 'base.yml').is_file():
+        print(candidate)
+        break
+else:
+    raise SystemExit('XcodeGen SettingPresets are missing; reinstall XcodeGen before packaging.')
+PY
+)"
+ditto "$PRESETS" "$TOOLS/SettingPresets"
+XCODEGEN_LICENSE="$($PY - "$(command -v xcodegen)" <<'PY'
+from pathlib import Path
+import sys
+license = Path(sys.argv[1]).resolve().parent.parent / 'LICENSE'
+if not license.is_file():
+    raise SystemExit('Include XcodeGen LICENSE from its installation before packaging.')
+print(license)
+PY
+)"
+cp "$XCODEGEN_LICENSE" "$TOOLS/XcodeGen-LICENSE"
+for helper in "$TOOLS/framebuffer-capturer" "$TOOLS/xcodegen"; do
+  codesign --force --options runtime --sign "${DEVELOPER_ID:--}" "$helper"
+done
+PYINSTALLER_SIGNING=()
+if [[ -n "${DEVELOPER_ID:-}" ]]; then
+  PYINSTALLER_SIGNING=(--codesign-identity "$DEVELOPER_ID" --osx-entitlements-file "$MACOS/Companion.entitlements")
+fi
+"$PY" -m PyInstaller --noconfirm --clean --onefile "${PYINSTALLER_SIGNING[@]}" \
   --name botflow-engine \
   --distpath "$ENGINE/dist" --workpath "$ENGINE/build" --specpath "$ENGINE/build" \
   --paths "$ENGINE/signer" \
   --add-binary "$ENGINE/signer/anisette_helper:." \
   --collect-all anisette --collect-all srp --collect-all lief --collect-all unicorn \
   --collect-all pymobiledevice3 \
+  --collect-all aiohttp --collect-all idb --collect-all grpclib \
+  --hidden-import simulator.worker --hidden-import simulator.readiness --hidden-import simulator.supervisor \
+  --hidden-import PIL.Image \
+  --add-binary "$TOOLS/framebuffer-capturer:simulator/tools" \
+  --add-binary "$TOOLS/xcodegen:simulator/tools" \
+  --add-data "$TOOLS/SettingPresets:simulator/tools/SettingPresets" \
+  --add-data "$TOOLS/XcodeGen-LICENSE:simulator/tools" \
+  --add-data "$ENGINE/simulator/native/orientation.m:simulator/native" \
+  --add-data "$ENGINE/simulator/native/notifypost.c:simulator/native" \
   --hidden-import apple_account --hidden-import device_backend --hidden-import ui \
   "$ENGINE/companion.py"
 test -x "$ENGINE/dist/botflow-engine" || { echo "engine freeze failed"; exit 1; }

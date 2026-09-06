@@ -30,6 +30,17 @@ import os
 import platform
 import plistlib
 import sys
+
+# Worker modes must not initialize Apple-account/signing code. Simulator builds
+# are unsigned and work without signing in to Apple in Companion.
+if __name__ == '__main__' and '--simulator-worker' in sys.argv:
+    from simulator.worker import main as simulator_main
+    simulator_main()
+    sys.exit(0)
+if __name__ == '__main__' and '--simulator-idb' in sys.argv:
+    from idb.cli.main import main as idb_main
+    sys.argv = [sys.argv[0], *sys.argv[sys.argv.index('--simulator-idb') + 1:]]
+    sys.exit(idb_main())
 import threading
 import traceback
 import subprocess
@@ -567,11 +578,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._html(ui.get_html())
             if p == "/botflow/v1/health":
                 rd = dev.readiness()
+                simulator = None
+                if dev.IS_MAC:
+                    from simulator.supervisor import ensure_started
+                    if ensure_started():
+                        simulator = {"protocolVersion": 1, "url": "http://127.0.0.1:17322"}
                 return self._json(200, {
                     "ok": True, "app": APP_NAME,
                     "source": ("mac-engine" if dev.IS_MAC
                                else "win-engine" if dev.IS_WIN else "engine"),
                     "platform": platform.system().lower(),
+                    "version": "1.1.0",
+                    "simulator": simulator,
                     "xcode": rd.get("ok", False),     # back-compat: tooling ready?
                     "toolingReady": rd.get("ok", False),
                     "backend": rd.get("backend"),

@@ -18,8 +18,8 @@ struct BotflowCompanionApp: App {
 
     var body: some Scene {
         MenuBarExtra("Botflow Companion", systemImage: "iphone.gen3") {
-            CompanionView(model: model)
-                .frame(width: 360)
+            ScrollView { CompanionView(model: model) }
+                .frame(width: 360, height: 650)
                 .onAppear { model.start() }
         }
         .menuBarExtraStyle(.window)
@@ -33,6 +33,8 @@ struct CompanionView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            Divider()
+            SimulatorSetupView()
             Divider()
             appleSection
             Divider()
@@ -230,6 +232,58 @@ struct CompanionView: View {
                 NSApplication.shared.terminate(nil)
             }.buttonStyle(.borderless).font(.caption)
         }
+    }
+}
+
+struct SimulatorSetupView: View {
+    @State private var health: EngineClient.SimulatorHealth?
+    @State private var checking = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label("Browser simulator preview", systemImage: "desktopcomputer")
+                .font(.subheadline.weight(.semibold))
+            Text("Build and preview on this Mac. Apple sign-in below is only needed for installing on a physical device.")
+                .font(.caption2).foregroundStyle(.secondary)
+            if let health = health {
+                Label(health.ready ? "Ready · \(health.xcodeVersion ?? "Xcode")" : "Finish simulator setup",
+                      systemImage: health.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(health.ready ? .green : .orange)
+                ForEach(health.checks.filter { !$0.ready }) { check in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(check.title).font(.caption.bold())
+                        Text(check.hint).font(.caption2).foregroundStyle(.secondary)
+                        if let raw = check.url, let url = URL(string: raw) {
+                            Link("Installation instructions", destination: url).font(.caption2)
+                        }
+                    }
+                }
+            }
+            if let error = error { Text(error).font(.caption2).foregroundStyle(.orange) }
+            HStack {
+                Button(checking ? "Checking…" : "Check simulator setup") {
+                    Task { await checkSetup() }
+                }.controlSize(.small).disabled(checking)
+                Link("Open Botflow", destination: URL(string: "https://botflow.io")!).font(.caption)
+            }
+        }
+        .task { await checkSetup() }
+    }
+
+    private func checkSetup() async {
+        checking = true; error = nil
+        defer { checking = false }
+        for attempt in 0..<3 {
+            do {
+                _ = try await EngineClient.health()
+                health = try await EngineClient.simulatorHealth()
+                return
+            } catch {
+                if attempt < 2 { try? await Task.sleep(nanoseconds: 700_000_000) }
+            }
+        }
+        self.error = "Open the latest Companion on an Apple Silicon Mac, then try again."
     }
 }
 

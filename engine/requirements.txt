@@ -20,3 +20,6 @@ pillow>=10.0
 pymobiledevice3>=4.0
 # pymobiledevice3 needs win32security on Windows.
 pywin32>=306; sys_platform == "win32"
+# Mac-only simulator worker and its bundled input CLI.
+aiohttp>=3.12,<4; sys_platform == "darwin"
+fb-idb==1.1.7; sys_platform == "darwin"

@@ -27,6 +27,27 @@ struct EngineClient {
         var devModeDisabled: Bool { developerMode == "disabled" }
     }
     struct DevicesResponse: Decodable { let devices: [Device] }
+    struct SimulatorCheck: Decodable, Identifiable {
+        let code: String
+        let ready: Bool
+        let title: String
+        let hint: String
+        let url: String?
+        var id: String { code }
+    }
+    struct SimulatorHealth: Decodable {
+        let ready: Bool
+        let xcodeVersion: String?
+        let checks: [SimulatorCheck]
+    }
+    static func simulatorHealth() async throws -> SimulatorHealth {
+        // The worker trusts only the Botflow origin and binds only to loopback.
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:17322/health")!)
+        req.setValue("https://botflow.io", forHTTPHeaderField: "Origin")
+        req.timeoutInterval = 30
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return try JSONDecoder().decode(SimulatorHealth.self, from: data)
+    }
     struct Event: Decodable, Identifiable, Hashable {
         let seq: Int
         let at: Double
