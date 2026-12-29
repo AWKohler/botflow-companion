@@ -43,6 +43,7 @@ if __name__ == '__main__' and '--simulator-idb' in sys.argv:
     sys.exit(idb_main())
 import threading
 import traceback
+import shutil
 import subprocess
 import tempfile
 import time
@@ -80,6 +81,8 @@ _SESSION_PATH = (Path.home() / "Library" / "Application Support"
 # Session + job state (in-memory; re-login on restart for now)
 # ──────────────────────────────────────────────────────────────────────────────
 _lock = threading.Lock()
+# One install at a time: they share the Apple session and the device tools.
+_install_lock = threading.Lock()
 SESSION = {
     "signer": None,      # logged-in AppleSigner
     "appleId": None,
@@ -255,6 +258,7 @@ def _finalize_login(signer, apple_id):
         SESSION["appleId"] = apple_id
         SESSION["team"] = team
         SESSION["accountType"] = account_type
+        SESSION["certificateLimit"] = None
         SESSION["_pending_signer"] = None
         SESSION["_pending_password"] = None
         SESSION["_pending_2fa_type"] = None
@@ -340,41 +344,34 @@ def _download(url, dest):
         )
 
 
-def _installed_apps(device_id):
-    """Return [{bundleIdentifier, name}] for apps installed on the device."""
-    return dev.installed_apps(device_id)
-
-
-def _uninstall_app(device_id, bundle_id):
-    try:
-        return dev.uninstall(device_id, bundle_id).returncode == 0
-    except Exception:
-        return False
-
-
-# Apple's free-developer-profile install limit (max 3 sideloaded apps).
-_FREE_LIMIT_MARKERS = (
-    "maximum number of installed apps using a free developer profile",
-    "ApplicationVerificationFailed",
-)
+# What iOS says when a free account already has its 3 apps on the device. Only
+# this text: ApplicationVerificationFailed alone covers every signing problem.
+_FREE_LIMIT_MARKER = "maximum number of installed apps using a free developer profile"
 
 
 def _is_free_limit_error(text):
-    t = (text or "")
-    return any(m in t for m in _FREE_LIMIT_MARKERS)
+    return _FREE_LIMIT_MARKER in (text or "")
 
 
-def _prunable_botflow_apps(device_id, keep_bundle_id=None):
-    """Candidate apps we may remove ONLY when at the free-install limit: our own
-    com.botflow.* dev installs (never the user's other apps), excluding the one
-    we're installing. The caller removes these one at a time, retrying after
-    each, so we free the MINIMUM number of slots needed — not all of them."""
-    out = []
-    for a in _installed_apps(device_id):
-        bid = a.get("bundleIdentifier", "") or ""
-        if bid and bid != keep_bundle_id and "com.botflow" in bid.lower():
-            out.append(bid)
-    return out
+def _install_error(text):
+    """The device tools' output as something the user can act on."""
+    low = (text or "").lower()
+    if "timed out" in low:
+        return ("Installing took too long. Keep the iPhone unlocked and connected, "
+                "then install again.")
+    if "passcode" in low or "device is locked" in low or "was locked" in low:
+        return "Your iPhone is locked. Unlock it, then install again."
+    return f"The iPhone did not accept the app: {(text or '').strip()[-400:]}"
+
+
+def _end_session(signer):
+    """Sign out after Apple refused the saved session, unless it was replaced."""
+    with _lock:
+        if SESSION["signer"] is not signer:
+            return
+        for k in ("signer", "certificateLimit"):
+            SESSION[k] = None
+    _SESSION_PATH.unlink(missing_ok=True)
 
 
 def _account_type_from_ipa(signed_ipa):
@@ -405,18 +402,27 @@ def _account_type_from_ipa(signed_ipa):
 
 
 def run_install(job_id, device_id, ipa_url, ipa_path):
+    with _install_lock:
+        _run_install(job_id, device_id, ipa_url, ipa_path)
+
+
+def _run_install(job_id, device_id, ipa_url, ipa_path):
+    work = Path(tempfile.mkdtemp(prefix="botflow-install-"))
+    signer = SESSION["signer"]
     try:
         emit_event("info", "Run on iPhone", "Starting install…", job_id)
-        signer = SESSION["signer"]
         if not signer:
-            _set_job(job_id, state="failed", error="Not signed in to Apple ID.")
+            _set_job(job_id, state="failed", code="signInRequired",
+                     error="Sign in to Apple in Botflow Companion, then install again.")
             emit_event("error", "Not signed in", "Sign in to Apple in Botflow Companion first.", job_id)
             return
 
-        work = Path(tempfile.mkdtemp(prefix="botflow-install-"))
+        # Apple's token lasts for hours and Companion runs for weeks.
+        signer.auth.get_xcode_token()
+
         if ipa_url:
             _set_job(job_id, state="running", message="Downloading build…")
-            _job_log(job_id, f"downloading {ipa_url}")
+            _job_log(job_id, "downloading " + ipa_url.split("?")[0])  # the rest is a secret
             emit_event("progress", "Downloading build", "Fetching the build from Botflow…", job_id)
             ipa_path = str(work / "app.ipa")
             _download(ipa_url, ipa_path)
@@ -431,7 +437,8 @@ def run_install(job_id, device_id, ipa_url, ipa_path):
         signed = str(work / "signed.ipa")
         signer.sign_ipa(ipa_path, output_path=signed, udid=device_id)
         with _lock:
-            SESSION["certificateLimit"] = None
+            if SESSION["signer"] is signer:
+                SESSION["certificateLimit"] = None
         # sign_ipa raises on failure, but belt-and-braces: never hand a file
         # that was never written to the device installer.
         if not Path(signed).exists():
@@ -445,7 +452,8 @@ def run_install(job_id, device_id, ipa_url, ipa_path):
         # (personal-team, 7-day, 3-app-limit) or paid account — more reliable
         # than listTeams. Correct the badge if it disagrees.
         detected = _account_type_from_ipa(signed)
-        if detected and detected != SESSION.get("accountType"):
+        if (detected and SESSION["signer"] is signer
+                and detected != SESSION.get("accountType")):
             SESSION["accountType"] = detected
             try:
                 _save_session(signer, SESSION.get("appleId"),
@@ -454,43 +462,26 @@ def run_install(job_id, device_id, ipa_url, ipa_path):
                 pass
             _job_log(job_id, f"account type detected from profile: {detected}")
 
-        bundle_id = _bundle_id_of(signed)
-
-        def _do_install():
-            return dev.install(device_id, signed)
+        bundle_id = signer._get_bundle_id_from_ipa(signed)
 
         _set_job(job_id, state="running", message="Installing on device…")
         emit_event("progress", "Installing", "Installing on your iPhone…", job_id)
-        r = _do_install()
+        r = dev.install(device_id, signed)
         _job_log(job_id, (r.stdout or "").strip()[-500:])
 
-        # Free accounts cap sideloaded apps at 3. ONLY when we actually hit that
-        # limit do we free space — and then we remove our OWN com.botflow.* builds
-        # ONE AT A TIME, retrying after each, so we free the minimum number of
-        # slots needed rather than wiping every Botflow app on the device.
-        if r.returncode != 0 and _is_free_limit_error((r.stderr or "") + (r.stdout or "")):
-            candidates = _prunable_botflow_apps(device_id, keep_bundle_id=bundle_id)
-            for bid in candidates:
-                if not (r.returncode != 0 and _is_free_limit_error((r.stderr or "") + (r.stdout or ""))):
-                    break  # we're under the limit now — stop removing.
-                emit_event("progress", "Freeing space",
-                           "Free Apple account is at its 3-app limit — removing one old Botflow build…", job_id)
-                if _uninstall_app(device_id, bid):
-                    _job_log(job_id, f"removed one botflow app to free a slot: {bid}")
-                    r = _do_install()
-                    _job_log(job_id, (r.stdout or "").strip()[-500:])
-            if r.returncode != 0 and _is_free_limit_error((r.stderr or "") + (r.stdout or "")):
-                msg = ("Your iPhone has reached the free Apple account limit of 3 "
-                       "installed apps. Delete an app you installed via Botflow/Xcode "
-                       "from your Home Screen, then try again.")
-                _set_job(job_id, state="failed", error=msg, freeLimit=True)
+        if r.returncode != 0:
+            output = (r.stderr or "") + (r.stdout or "")
+            if _is_free_limit_error(output):
+                # Never remove an app for the user: its data goes with it.
+                msg = ("Your iPhone already has the 3 apps a free Apple account allows. "
+                       "Delete one you installed with Botflow or Xcode from the Home "
+                       "Screen (this also deletes its data), then install again.")
+                _set_job(job_id, state="failed", error=msg, code="appLimit")
                 emit_event("error", "iPhone app limit reached", msg, job_id)
                 return
-
-        if r.returncode != 0:
-            err = f"devicectl install failed: {(r.stderr or r.stdout).strip()[-400:]}"
+            err = _install_error(r.stderr or r.stdout)
             _set_job(job_id, state="failed", error=err)
-            emit_event("error", "Install failed", err[-180:], job_id)
+            emit_event("error", "Install failed", err[:180], job_id)
             return
 
         # Try to launch; first launch needs the user to Trust the dev cert.
@@ -513,23 +504,24 @@ def run_install(job_id, device_id, ipa_url, ipa_path):
                  message="Installed" + (" and launched." if launched else "."))
         emit_event("success", "Installed on iPhone",
                    "Your app is on your iPhone" + (" and launched." if launched else "."), job_id)
+    except apple_account.SessionExpired:
+        _end_session(signer)
+        msg = "Your Apple sign-in has expired. Sign in again in Botflow Companion, then install again."
+        _set_job(job_id, state="failed", error=msg, code="signInRequired")
+        emit_event("error", "Sign in to Apple again", msg, job_id)
     except signing_identity.CertificateLimitError as e:
         with _lock:
-            SESSION["certificateLimit"] = {"teamId": e.team_id, "certificates": e.certificates}
+            if SESSION["signer"] is signer:
+                SESSION["certificateLimit"] = {
+                    "teamId": e.team_id, "certificates": e.certificates}
         _set_job(job_id, state="failed", error=str(e), code="certificateLimit")
         emit_event("error", "Choose a certificate to replace", str(e), job_id)
     except Exception as e:
         traceback.print_exc()
         _set_job(job_id, state="failed", error=str(e))
         emit_event("error", "Install failed", str(e)[:180], job_id)
-
-
-def _bundle_id_of(ipa_path):
-    try:
-        signer = SESSION["signer"]
-        return signer._get_bundle_id_from_ipa(ipa_path)
-    except Exception:
-        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def replace_certificate(serial):
@@ -538,11 +530,14 @@ def replace_certificate(serial):
         limit, signer = SESSION["certificateLimit"], SESSION["signer"]
     if not limit or not signer or serial not in [c["serialNumber"] for c in limit["certificates"]]:
         raise ValueError("That certificate is no longer waiting to be replaced. Run the install again.")
-    portal = apple_account.DeveloperPortal(signer.auth)
-    portal.select_team(limit["teamId"])
-    portal.revoke_certificate(serial)
+    with signing_identity.lock:
+        signer.auth.get_xcode_token()
+        portal = apple_account.DeveloperPortal(signer.auth)
+        portal.select_team(limit["teamId"])
+        portal.revoke_certificate(serial)
     with _lock:
-        SESSION["certificateLimit"] = None
+        if SESSION["certificateLimit"] is limit:
+            SESSION["certificateLimit"] = None
 
 
 def start_install(device_id, ipa_url, ipa_path):
@@ -610,6 +605,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self._cors()
         self.send_header("content-type", "text/html; charset=utf-8")
+        # Another page must not be able to show this one and steer clicks on it.
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -634,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                     "source": ("mac-engine" if dev.IS_MAC
                                else "win-engine" if dev.IS_WIN else "engine"),
                     "platform": platform.system().lower(),
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                     "simulator": simulator,
                     "xcode": rd.get("ok", False),     # back-compat: tooling ready?
                     "toolingReady": rd.get("ok", False),

@@ -81,6 +81,16 @@ struct CompanionView: View {
                     Text("Team · \(team)").font(.caption).foregroundStyle(.secondary)
                 }
                 accountTypePanel
+                if model.needsCertificateChoice {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Your Apple account has no room for another certificate.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Link("Choose one to replace", destination: EngineClient.base)
+                            .font(.caption)
+                    }
+                }
                 Button("Sign out") { Task { await model.signOut() } }
                     .buttonStyle(.link).font(.caption)
             }
@@ -92,6 +102,8 @@ struct CompanionView: View {
                 TextField("123456", text: $model.codeField).textFieldStyle(.roundedBorder)
                 Button(model.busy ? "Verifying…" : "Verify") { Task { await model.verify2fa() } }
                     .disabled(model.busy || model.codeField.isEmpty)
+                Button("No code? Start over") { model.restartSignIn() }
+                    .buttonStyle(.link).font(.caption)
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -102,7 +114,7 @@ struct CompanionView: View {
                 SecureField("Password", text: $model.passwordField).textFieldStyle(.roundedBorder)
                 Button(model.busy ? "Signing in…" : "Sign In") { Task { await model.signIn() } }
                     .disabled(model.busy || model.emailField.isEmpty || model.passwordField.isEmpty)
-                Text("A free Apple ID works — apps re-sign every 7 days. A paid account ($99/yr) signs for a year.")
+                Text("A free Apple ID works: apps open for 7 days, then you install them again. With a paid account ($99/yr) they last a year.")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
         }
@@ -173,7 +185,7 @@ struct CompanionView: View {
     @ViewBuilder private var deviceSection: some View {
         Text("Devices").font(.subheadline.bold())
         if !model.xcodeOK {
-            Label("Xcode command-line tools not detected. Run: xcode-select --install",
+            Label(model.setupHint.isEmpty ? "Installing on an iPhone needs Xcode." : model.setupHint,
                   systemImage: "exclamationmark.triangle.fill")
                 .font(.caption).foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)

@@ -4,11 +4,13 @@ import http.client
 import json
 import os
 import plistlib
+import ssl
 import stat
 import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -138,6 +140,29 @@ class IdentityTests(unittest.TestCase):
         self.store.obtain(portal, True)
         self.assertEqual(portal.revoked, [serial])
 
+    def test_companion_on_another_computer_is_offered_not_replaced(self):
+        portal = Portal()
+        si.SigningIdentityStore(Path(self.dir.name) / "laptop").obtain(portal, True)
+        with self.assertRaises(si.CertificateLimitError) as caught:
+            self.store.obtain(portal, True)
+        self.assertEqual(portal.revoked, [])
+        self.assertIn("another computer", caught.exception.certificates[0]["machineName"])
+
+    def test_certificate_survives_a_lost_answer(self):
+        portal = Portal()
+        submit = portal.submit_csr
+        def lost(*a):
+            submit(*a)
+            raise OSError("connection reset")
+        portal.submit_csr = lost
+        with self.assertRaises(OSError):
+            self.store.obtain(portal, False)
+        self.assertEqual(stat.S_IMODE(os.stat(self.store._path(portal, "pending")).st_mode), 0o600)
+        portal.submit_csr = submit
+        self.assertEqual(self.store.obtain(portal, False)[1], portal.certs[0]["certContent"])
+        self.assertEqual((portal.submits, portal.revoked), (1, []))
+        self.assertFalse(self.store._path(portal, "pending").exists())
+
     def test_other_errors_revoke_nothing(self):
         portal = Portal()
         portal.foreign(si.LEGACY_MACHINE_NAME)
@@ -207,6 +232,108 @@ class ProfileTests(unittest.TestCase):
         signer, _ = self.signer(short, short)
         self.assertEqual(signer._usable_profile("A", b"c", UDID), short)
 
+    def test_expired_profile_never_signs(self):
+        gone = profile([b"c"], left=-1)
+        signer, _ = self.signer(gone, gone)
+        with self.assertRaises(RuntimeError):
+            signer._usable_profile("A", b"c", UDID)
+
+
+class AppleConnectionTests(unittest.TestCase):
+    def test_every_connection_is_verified(self):
+        session = apple_account._session
+        self.assertIs(session.verify, True)
+        for host, own_root in (("gsa.apple.com", True), ("developerservices2.apple.com", False)):
+            adapter = session.get_adapter(f"https://{host}/x")
+            self.assertEqual(isinstance(adapter, apple_account._AppleRootAdapter), own_root)
+        context = apple_account._AppleRootAdapter._context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(len(context.get_ca_certs()), 1)
+
+    def test_only_apple_can_call_a_team_free(self):
+        free = apple_account.DeveloperPortal._team_is_marked_free
+        self.assertFalse(free({"teamId": "T"}))
+
+
+class InstallTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.ipa = str(Path(self.dir.name) / "app.ipa")
+        Path(self.ipa).write_bytes(b"PK")
+        self.saved = Path(self.dir.name) / "session"
+        self.saved.write_text("{}")
+        self.installed = SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.calls = []
+        def install(*_):
+            self.calls.append("install")
+            return self.installed
+        for target, name, value in (
+                (companion, "_SESSION_PATH", self.saved),
+                (companion.dev, "install", install),
+                (companion.dev, "launch", lambda *_: SimpleNamespace(returncode=0, stdout="", stderr=""))):
+            self.addCleanup(setattr, target, name, getattr(target, name))
+            setattr(target, name, value)
+        self.addCleanup(companion.SESSION.update, signer=None, certificateLimit=None)
+
+    def install(self, token=lambda: None, sign=None):
+        def write(ipa, output_path, udid):
+            Path(output_path).write_bytes(b"PK")
+        signer = SimpleNamespace(auth=SimpleNamespace(get_xcode_token=token),
+                                 sign_ipa=sign or write, _get_bundle_id_from_ipa=lambda _: "com.x")
+        companion.SESSION["signer"] = signer
+        companion.JOBS.pop("job", None)
+        companion.run_install("job", UDID, None, self.ipa)
+        return companion.JOBS["job"]
+
+    def test_success(self):
+        self.assertEqual(self.install()["state"], "succeeded")
+
+    def test_expired_sign_in_asks_to_sign_in_again(self):
+        def expired(): raise apple_account.SessionExpired("ec=-20101")
+        job = self.install(expired)
+        self.assertEqual((job["state"], job["code"]), ("failed", "signInRequired"))
+        self.assertIsNone(companion.SESSION["signer"])
+        self.assertFalse(self.saved.exists())
+
+    def test_no_connection_keeps_the_sign_in(self):
+        def offline(): raise Exception("Couldn't reach Apple.")
+        self.assertEqual(self.install(offline)["state"], "failed")
+        self.assertIsNotNone(companion.SESSION["signer"])
+        self.assertTrue(self.saved.exists())
+
+    def test_app_limit_is_explained_and_nothing_is_removed(self):
+        self.installed = SimpleNamespace(returncode=1, stdout="", stderr=(
+            "ApplicationVerificationFailed: This device has reached the maximum number of "
+            "installed apps using a free developer profile"))
+        self.assertEqual(self.install()["code"], "appLimit")
+        self.installed.stderr = "ApplicationVerificationFailed: bad signature"
+        self.assertNotEqual(self.install().get("code"), "appLimit")
+        self.assertEqual(self.calls, ["install"] * 2)
+        self.assertFalse(hasattr(companion.dev, "uninstall"))
+
+    def test_another_accounts_limit_is_not_shown(self):
+        def sign(*_, **__):
+            companion.SESSION["signer"] = None
+            raise si.CertificateLimitError("T", [{"serialNumber": "0A"}])
+        companion.SESSION["certificateLimit"] = None
+        self.assertEqual(self.install(sign=sign)["code"], "certificateLimit")
+        self.assertIsNone(companion.SESSION["certificateLimit"])
+
+    def test_extensions_are_refused_before_apple_is_asked(self):
+        with zipfile.ZipFile(self.ipa, "w") as z:
+            z.writestr("Payload/A.app/PlugIns/W.appex/Info.plist", "")
+        signer = object.__new__(apple_account.AppleSigner)
+        signer._get_bundle_id_from_ipa = lambda _: "com.x.app"
+        with self.assertRaisesRegex(RuntimeError, "widget"):
+            signer.sign_ipa(self.ipa, output_path=self.ipa + ".out", udid=UDID)
+
+    def test_a_slow_device_tool_is_a_failure_not_a_crash(self):
+        r = companion.dev._run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
+        self.assertEqual(r.returncode, companion.dev.TIMED_OUT)
+        self.assertIn("too long", companion._install_error(r.stderr))
+
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
@@ -233,6 +360,12 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual((status, cors), (403, None))
         self.assertEqual(self.call("GET", "/auth/status", host="evil.example:17321")[0], 403)
 
+    def test_control_panel_cannot_be_framed(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        c.request("GET", "/", headers={"Host": "127.0.0.1:17321"})
+        r = c.getresponse()
+        self.assertEqual((r.status, r.getheader("X-Frame-Options")), (200, "DENY"))
+
     def test_replacing_a_certificate_needs_the_control_panel_and_a_listed_one(self):
         revoked = []
         class P:
@@ -241,7 +374,8 @@ class ServerTests(unittest.TestCase):
             def revoke_certificate(self, s): revoked.append(s)
         real, apple_account.DeveloperPortal = apple_account.DeveloperPortal, P
         self.addCleanup(setattr, apple_account, "DeveloperPortal", real)
-        companion.SESSION.update(signer=SimpleNamespace(auth=None), certificateLimit={
+        companion.SESSION.update(signer=SimpleNamespace(
+            auth=SimpleNamespace(get_xcode_token=lambda: None)), certificateLimit={
             "teamId": "T", "certificates": [{"serialNumber": "0A"}]})
         own = "http://127.0.0.1:17321"
         path = "/certificates/replace"

@@ -24,6 +24,7 @@ import os
 import platform
 import plistlib
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -37,15 +38,68 @@ from signing_identity import SigningIdentityStore, profile_problem
 
 try:
     import requests
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    from requests.adapters import HTTPAdapter
 except ImportError:
     print("[!] 'requests' not installed. Run: pip install requests")
     sys.exit(1)
 
-# Module-level session with SSL verification disabled (handles self-signed certs)
+# Apple's sign-in server presents a certificate from Apple's own root, which is
+# not in the public bundle requests uses. Trust exactly that root for it. Every
+# other host is checked the usual way.
+# https://www.apple.com/appleca/AppleIncRootCertificate.cer, SHA-256
+# B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024
+APPLE_ROOT_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIEuzCCA6OgAwIBAgIBAjANBgkqhkiG9w0BAQUFADBiMQswCQYDVQQGEwJVUzET
+MBEGA1UEChMKQXBwbGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlv
+biBBdXRob3JpdHkxFjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwHhcNMDYwNDI1MjE0
+MDM2WhcNMzUwMjA5MjE0MDM2WjBiMQswCQYDVQQGEwJVUzETMBEGA1UEChMKQXBw
+bGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkx
+FjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQDkkakJH5HbHkdQ6wXtXnmELes2oldMVeyLGYne+Uts9QerIjAC6Bg+
++FAJ039BqJj50cpmnCRrEdCju+QbKsMflZ56DKRHi1vUFjczy8QPTc4UadHJGXL1
+XQ7Vf1+b8iUDulWPTV0N8WQ1IxVLFVkds5T39pyez1C6wVhQZ48ItCD3y6wsIG9w
+tj8BMIy3Q88PnT3zK0koGsj+zrW5DtleHNbLPbU6rfQPDgCSC7EhFi501TwN22IW
+q6NxkkdTVcGvL0Gz+PvjcM3mo0xFfh9Ma1CWQYnEdGILEINBhzOKgbEwWOxaBDKM
+aLOPHd5lc/9nXmW8Sdh2nzMUZaF3lMktAgMBAAGjggF6MIIBdjAOBgNVHQ8BAf8E
+BAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUK9BpR5R2Cf70a40uQKb3
+R01/CF4wHwYDVR0jBBgwFoAUK9BpR5R2Cf70a40uQKb3R01/CF4wggERBgNVHSAE
+ggEIMIIBBDCCAQAGCSqGSIb3Y2QFATCB8jAqBggrBgEFBQcCARYeaHR0cHM6Ly93
+d3cuYXBwbGUuY29tL2FwcGxlY2EvMIHDBggrBgEFBQcCAjCBthqBs1JlbGlhbmNl
+IG9uIHRoaXMgY2VydGlmaWNhdGUgYnkgYW55IHBhcnR5IGFzc3VtZXMgYWNjZXB0
+YW5jZSBvZiB0aGUgdGhlbiBhcHBsaWNhYmxlIHN0YW5kYXJkIHRlcm1zIGFuZCBj
+b25kaXRpb25zIG9mIHVzZSwgY2VydGlmaWNhdGUgcG9saWN5IGFuZCBjZXJ0aWZp
+Y2F0aW9uIHByYWN0aWNlIHN0YXRlbWVudHMuMA0GCSqGSIb3DQEBBQUAA4IBAQBc
+NplMLXi37Yyb3PN3m/J20ncwT8EfhYOFG5k9RzfyqZtAjizUsZAS2L70c5vu0mQP
+y3lPNNiiPvl4/2vIB+x9OYOLUyDTOMSxv5pPCmv/K/xZpwUJfBdAVhEedNO3iyM7
+R6PVbyTi69G3cN8PReEnyvFteO3ntRcXqNx+IjXKJdXZD9Zr1KIkIxH3oayPc4Fg
+xhtbCS+SsvhESPBgOJ4V9T0mZyCKM2r3DYLP3uujL/lTaltkwGMzd/c6ByxW69oP
+IQ7aunMZT7XZNn/Bh1XZp5m5MkL72NVxnn6hUrcbvZNCJBIqxw8dtk2cXmPIS4AX
+UKqK1drk/NAJBzewdXUh
+-----END CERTIFICATE-----
+"""
+
+
+class _AppleRootAdapter(HTTPAdapter):
+    @staticmethod
+    def _context():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # checks name and chain
+        context.load_verify_locations(cadata=APPLE_ROOT_CA)
+        return context
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=self._context(), **kwargs)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        return super().proxy_manager_for(proxy, ssl_context=self._context(), **kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        """Leave the context alone: requests would add its public bundle to it."""
+        conn.cert_reqs = "CERT_REQUIRED"
+
+
 _session = requests.Session()
-_session.verify = False
+_session.mount("https://gsa.apple.com/", _AppleRootAdapter())
 
 
 # ─── Constants ────────────────────────────────────────────────────────────────
@@ -803,13 +857,19 @@ class AppleAuth:
                 if attempt < 2:
                     time.sleep(3)
         else:
-            raise Exception(f"Xcode token request failed after 3 attempts: {last_err}")
+            raise Exception("Couldn't reach Apple. Check your internet connection, then try "
+                            f"again. ({type(last_err).__name__})") from last_err
 
         status = r.get("Status", {})
         ec = status.get("ec", -1)
         if ec != 0:
             em = status.get("em", "Unknown")
-            raise Exception(f"App token request failed (ec={ec}): {em}")
+            # -22421 is about the device data sent along, not the sign-in; no code
+            # at all is a broken answer. Neither is a reason to sign the user out.
+            if ec in (-1, -22421):
+                raise Exception(f"Apple could not confirm the sign-in just now (ec={ec}). "
+                                "Try again in a minute.")
+            raise SessionExpired(f"App token request failed (ec={ec}): {em}")
 
         # Decrypt the encrypted token
         et = r.get("et", b"")
@@ -845,6 +905,10 @@ class AppleAuth:
 
 # ─── Apple Developer Portal API ──────────────────────────────────────────────
 
+class SessionExpired(Exception):
+    """Apple no longer accepts the saved sign-in."""
+
+
 class PortalError(Exception):
     """An error Apple's developer portal answered with, and its result code."""
 
@@ -862,6 +926,7 @@ class DeveloperPortal:
     def __init__(self, auth: AppleAuth):
         self.auth = auth
         self.team_id: Optional[str] = None
+        # Only when Apple says so; it decides what may be revoked unasked.
         self.team_is_free = False
 
     def _request(self, action: str, params: dict = None,
@@ -934,7 +999,12 @@ class DeveloperPortal:
 
     @staticmethod
     def _team_is_free(t) -> bool:
-        """A free Xcode personal team (fp22 / XCODE_FREE_USER) vs a paid program."""
+        """Free rather than paid; without any membership information, free."""
+        return DeveloperPortal._team_is_marked_free(t) or not t.get("memberships")
+
+    @staticmethod
+    def _team_is_marked_free(t) -> bool:
+        """Apple says so: an Xcode personal team (fp22 / XCODE_FREE_USER)."""
         roles = ((t.get("currentTeamMember") or {}).get("roles")) or []
         if any("FREE" in str(r).upper() for r in roles):
             return True
@@ -943,7 +1013,7 @@ class DeveloperPortal:
                 return True
             if "free provisioning" in (m.get("name") or "").lower():
                 return True
-        return not t.get("memberships")
+        return False
 
     def select_team(self, team_id: str = None) -> str:
         """Select a team. When the Apple ID belongs to several, prefer the PAID
@@ -960,21 +1030,21 @@ class DeveloperPortal:
             for t in teams:
                 if t["teamId"] == team_id:
                     self.team_id = team_id
-                    self.team_is_free = self._team_is_free(t)
+                    self.team_is_free = self._team_is_marked_free(t)
                     print(f"[+] Selected team: {t.get('name', team_id)}")
                     return team_id
             raise Exception(f"Team {team_id} not found")
 
         if len(teams) == 1:
             self.team_id = teams[0]["teamId"]
-            self.team_is_free = self._team_is_free(teams[0])
+            self.team_is_free = self._team_is_marked_free(teams[0])
             print(f"[+] Team: {teams[0].get('name', '')} ({self.team_id})")
             return self.team_id
 
         paid = [t for t in teams if not self._team_is_free(t)]
         chosen = paid[0] if paid else teams[0]
         self.team_id = chosen["teamId"]
-        self.team_is_free = self._team_is_free(chosen)
+        self.team_is_free = self._team_is_marked_free(chosen)
         print(f"[+] Selected {'paid' if paid else 'free'} team: "
               f"{chosen.get('name','')} ({self.team_id})")
         return self.team_id
@@ -1099,6 +1169,11 @@ class DeveloperPortal:
                     if found.get("appIdId"):
                         print(f"[*] App ID already exists, reusing: {ident}")
                         return found, ident
+                if "maximum" in msg and "app id" in msg:
+                    raise RuntimeError(
+                        "Your Apple account has registered as many new apps as Apple "
+                        "allows for now. A free account can register 10 every 7 days. "
+                        "Apps you already installed can still be updated.") from e
                 # "is not available" (9401, taken by another team) → next candidate.
                 print(f"[!] App ID '{ident}' unavailable — trying next option")
 
@@ -1254,10 +1329,11 @@ class AppleSigner:
         lacks the certificate or device, or is close to expiring."""
         profile, profile_id = self.portal.download_provisioning_profile(app_id_id)
         problem = profile_problem(profile, cert_der, udid)
-        if problem and profile_id:
+        if problem:
             print(f"[*] Renewing provisioning profile: {problem}")
             try:
-                self.portal.delete_provisioning_profile(profile_id)
+                if profile_id:
+                    self.portal.delete_provisioning_profile(profile_id)
             except PortalError as e:
                 # Free profiles cannot be deleted; Apple renews them on download.
                 print(f"[*] Could not delete the old profile: {e}")
@@ -1457,7 +1533,8 @@ class AppleSigner:
                 cmd.append(str(path))
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 if r.returncode != 0:
-                    print(f"  [!] codesign {Path(path).name}: {r.stderr.strip()[:120]}")
+                    raise RuntimeError(
+                        f"codesign could not sign {Path(path).name}: {r.stderr.strip()[:300]}")
 
             # Frameworks (no entitlements)
             fw_dir = app_path / "Frameworks"
@@ -1621,6 +1698,15 @@ class AppleSigner:
                     f"could not determine bundle id from {ipa_path} "
                     "(no Payload/*.app/Info.plist with CFBundleIdentifier)"
                 )
+
+        # Each extension needs an App ID and profile of its own, which this does
+        # not do yet. The iPhone would refuse the app after a long wait.
+        with zipfile.ZipFile(ipa_path) as z:
+            if any(".appex/" in n for n in z.namelist()):
+                raise RuntimeError(
+                    "This app includes an extension, such as a widget. Run on iPhone "
+                    "cannot install apps with extensions yet. Ask Botflow to remove "
+                    "the extension, then try again.")
 
         app_name = bundle_id.split(".")[-1] if bundle_id else "App"
 

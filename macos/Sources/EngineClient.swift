@@ -11,6 +11,10 @@ struct EngineClient {
         let appleId: String?
         let team: String?
         let accountType: String?   // "free" | "paid"
+        let setupHint: String?
+        // Present while Apple has no room for our certificate.
+        struct CertificateLimit: Decodable {}
+        let certificateLimit: CertificateLimit?
     }
     struct Device: Decodable, Identifiable, Hashable {
         let id: String

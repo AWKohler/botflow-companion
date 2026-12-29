@@ -111,6 +111,7 @@ _HTML = r"""<!DOCTYPE html>
       <label>Two-factor code</label>
       <input id="code" inputmode="numeric" placeholder="123456" autocomplete="one-time-code" />
       <button class="primary" id="codeBtn">Verify</button>
+      <button class="ghost" id="restartBtn" style="margin-top:8px">No code? Start over</button>
     </div>
     <div class="err" id="authErr"></div>
   </div>
@@ -137,7 +138,7 @@ _HTML = r"""<!DOCTYPE html>
     <div id="certList"></div>
     <div class="err" id="certErr"></div>
   </div>
-  <div class="card hidden" id="certDone">Certificate removed. Go back to Botflow and choose Run on iPhone again.</div>
+  <div class="card hidden" id="certDone">Certificate removed. Go back to Botflow and install again.</div>
 
   <!-- Devices -->
   <div class="card" id="devCard">
@@ -177,7 +178,7 @@ async function refresh(){
     $("#acctEmail").textContent = h.appleId||"";
     $("#acctTeam").textContent = h.team ? ("Team · "+h.team) : "";
     $("#acctNote").textContent = h.accountType==="free"
-      ? "Free account: apps are signed for 7 days and you can keep up to 3 installed at once."
+      ? "Free account: apps open for 7 days, then you install them again from Botflow. You can keep up to 3 installed at once."
       : "";
   }
   renderCertificates(h.certificateLimit);
@@ -199,7 +200,7 @@ function renderCertificates(limit){
     const text = document.createElement("div");
     const name = document.createElement("div"); name.className = "nm"; name.textContent = c.name;
     const meta = document.createElement("div"); meta.className = "meta";
-    meta.textContent = [c.machineName && "Made on: "+c.machineName, c.expires && "Expires "+c.expires].filter(Boolean).join(" · ");
+    meta.textContent = [c.machineName && "Made on: "+c.machineName, c.expires && "Expires "+c.expires, "Serial …"+c.serialNumber.slice(-6)].filter(Boolean).join(" · ");
     text.append(name, meta);
     const btn = document.createElement("button"); btn.className = "ghost"; btn.style.marginLeft = "auto";
     btn.textContent = "Replace";
@@ -219,32 +220,45 @@ async function refreshDevices(){
   const list = $("#devList");
   const devs = (d&&d.devices)||[];
   if(!devs.length){ list.innerHTML = '<div class="muted">Plug in your iPhone with a cable, unlock it, and tap “Trust”.</div>'; return; }
-  list.innerHTML = devs.map(dev=>{
-    const dm = dev.developerMode;
-    let pill, extra="";
-    if(dm==="enabled"){ pill='<span class="pill ok">Developer Mode on</span>'; }
-    else if(dm==="disabled"){ pill='<span class="pill warn">Developer Mode off</span>';
-      extra = `<ol class="steps">
-        <li>Click <b>Enable Developer Mode</b> below.</li>
-        <li>On your iPhone: Settings → Privacy &amp; Security → Developer Mode → turn on.</li>
-        <li>Restart iPhone, then confirm.</li></ol>
-        <button class="ghost" style="margin-top:8px" onclick="enableDevMode('${dev.id}',this)">Enable Developer Mode</button>`; }
-    else { pill='<span class="pill off">'+(dm||"checking")+'</span>'; }
+  // Names come from the device, so they are only ever set as text.
+  list.textContent = "";
+  for(const dev of devs){
+    const row = el("div", "dev"), text = el("div");
     const transport = dev.transport==="localNetwork"?"Wi-Fi":dev.transport==="wired"?"USB":"";
-    return `<div class="dev"><div class="ic">📱</div>
-      <div><div class="nm">${dev.name||"iPhone"}</div>
-      <div class="meta">iOS ${dev.osVersion||"?"}${transport?" · "+transport:""}</div></div>
-      ${pill}</div>${extra}`;
-  }).join("");
+    text.append(el("div", "nm", dev.name||"iPhone"),
+      el("div", "meta", "iOS "+(dev.osVersion||"?")+(transport?" · "+transport:"")));
+    const dm = dev.developerMode;
+    row.append(el("div", "ic", "📱"), text,
+      dm==="enabled" ? el("span", "pill ok", "Developer Mode on")
+      : dm==="disabled" ? el("span", "pill warn", "Developer Mode off")
+      : el("span", "pill off", dm||"checking"));
+    list.append(row);
+    if(dm==="disabled"){
+      const steps = el("ol", "steps");
+      steps.append(el("li", "", "Click Enable Developer Mode below."),
+        el("li", "", "On your iPhone: Settings → Privacy & Security → Developer Mode → turn on."),
+        el("li", "", "Restart iPhone, then confirm."));
+      const btn = el("button", "ghost", "Enable Developer Mode");
+      btn.style.marginTop = "8px"; btn.onclick = ()=>enableDevMode(dev.id, btn);
+      list.append(steps, btn);
+    }
+  }
 }
 
-window.enableDevMode = async (id, btn)=>{
+function el(tag, cls, text){
+  const e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text!==undefined) e.textContent = text;
+  return e;
+}
+
+async function enableDevMode(id, btn){
   btn.disabled=true; btn.innerHTML='<span class="spin"></span> Enabling…';
   const r = await post("/devmode/enable", {deviceId:id});
   btn.disabled=false;
   btn.textContent = r.ok ? "Requested — confirm on iPhone & reboot" : ("Failed: "+(r.error||"unknown"));
   setTimeout(refreshDevices, 1500);
-};
+}
 
 $("#loginBtn").onclick = async ()=>{
   const btn=$("#loginBtn"); $("#authErr").textContent="";
@@ -268,6 +282,11 @@ $("#codeBtn").onclick = async ()=>{
   btn.disabled=false; btn.textContent="Verify";
   if(r.ok){ show($("#twofaStep"),false); show($("#loginStep"),true); refresh(); }
   else { $("#authErr").textContent = r.error || "Invalid code."; }
+};
+
+$("#restartBtn").onclick = ()=>{
+  show($("#twofaStep"),false); show($("#loginStep"),true);
+  $("#code").value=""; $("#authErr").textContent="Sign in again to get a new code.";
 };
 
 $("#logoutBtn").onclick = async ()=>{ await post("/auth/logout",{}); refresh(); };

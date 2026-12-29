@@ -5,8 +5,9 @@ both are kept, per Apple team and account, and used again for every install.
 Requesting a new certificate each time fills the account's small allowance.
 
 Certificates are revoked in two cases only:
-  * it is certainly ours: made by this copy of Companion, or by any version of
-    Companion on a free personal team (which has exactly one member);
+  * it is certainly ours: made by this copy of Companion for this account, or,
+    on a free personal team (which has exactly one member), by an old version
+    that did not keep its keys;
   * the user picked it, after CertificateLimitError told them there is no room.
 Apps signed with a revoked certificate can stop opening until reinstalled.
 """
@@ -26,7 +27,8 @@ MACHINE_NAME = "Botflow Companion"
 # nothing can sign with these certificates any more.
 LEGACY_MACHINE_NAME = "IOSSandboxExplorer"
 
-_lock = threading.RLock()
+# Held while certificates are requested, revoked or saved.
+lock = threading.RLock()
 
 
 class CertificateLimitError(Exception):
@@ -37,8 +39,8 @@ class CertificateLimitError(Exception):
         self.certificates = certificates
         super().__init__(
             "Your Apple account has no room for another development certificate. "
-            "Open Botflow Companion's control panel (http://127.0.0.1:17321), choose "
-            "a certificate to replace, then run the install again."
+            "Choose one to replace in Companion's control panel "
+            "(http://127.0.0.1:17321), then install again."
         )
 
 
@@ -124,19 +126,35 @@ class SigningIdentityStore:
             Path(tmp).unlink(missing_ok=True)
             raise
 
-    def _path(self, portal):
+    def _path(self, portal, kind="json"):
         account = hashlib.sha256(str(portal.auth.adsid).encode()).hexdigest()[:16]
         team = re.sub(r"[^A-Za-z0-9]", "", str(portal.team_id))
-        return self.directory / f"{team}-{account}.json"
+        return self.directory / f"{team}-{account}.{kind}"
 
-    def machine_id(self):
+    def machine_id(self, portal):
+        """Names this copy of Companion to Apple, differently for each account."""
         path = self.directory / "machine-id"
         try:
-            return str(uuid.UUID(path.read_text().strip())).upper()
+            value = uuid.UUID(path.read_text().strip())
         except (OSError, ValueError):
-            value = str(uuid.uuid4()).upper()
-            self._write(path, value)
-            return value
+            value = uuid.uuid4()
+            self._write(path, str(value))
+        return str(uuid.uuid5(value, str(portal.auth.adsid))).upper()
+
+    @staticmethod
+    def _pem(key):
+        from cryptography.hazmat.primitives import serialization as s
+        return key.private_bytes(s.Encoding.PEM, s.PrivateFormat.TraditionalOpenSSL,
+                                 s.NoEncryption()).decode()
+
+    def _read_pending(self, portal):
+        """The key of a request whose answer never arrived, if there is one."""
+        from cryptography.hazmat.primitives import serialization
+        try:
+            return serialization.load_pem_private_key(
+                self._path(portal, "pending").read_bytes(), None)
+        except (OSError, ValueError, TypeError):
+            return None
 
     def _read(self, portal):
         """(private_key, cert_der) or None. A damaged file counts as none."""
@@ -153,11 +171,9 @@ class SigningIdentityStore:
             return None
 
     def _save(self, portal, key, der):
-        from cryptography.hazmat.primitives import serialization as s
-        pem = key.private_bytes(s.Encoding.PEM, s.PrivateFormat.TraditionalOpenSSL,
-                                s.NoEncryption()).decode()
         self._write(self._path(portal), json.dumps({
-            "privateKey": pem, "certificate": base64.b64encode(der).decode()}))
+            "privateKey": self._pem(key), "certificate": base64.b64encode(der).decode()}))
+        self._path(portal, "pending").unlink(missing_ok=True)
 
     # ── choosing ─────────────────────────────────────────────────────────────
     @staticmethod
@@ -169,14 +185,14 @@ class SigningIdentityStore:
         margin = min(timedelta(days=7), (end - start) / 7)
         return datetime.now(timezone.utc) + margin < end
 
-    def _ours(self, entry, free_team):
-        if entry.get("machineId") and str(entry["machineId"]).upper() == self.machine_id():
+    def _ours(self, portal, entry, free_team):
+        if str(entry.get("machineId") or "").upper() == self.machine_id(portal):
             return True
-        return free_team and entry.get("machineName") in (MACHINE_NAME, LEGACY_MACHINE_NAME)
+        return free_team and entry.get("machineName") == LEGACY_MACHINE_NAME
 
     def obtain(self, portal, free_team):
         """The (private_key, cert_der) to sign with; a new one only when needed."""
-        with _lock:
+        with lock:
             saved = self._read(portal)
             if saved and self._lasts(saved[1]):
                 # Apple's list says whether it is still valid. If the list cannot
@@ -188,18 +204,31 @@ class SigningIdentityStore:
             return self._create(portal, free_team)
 
     def _create(self, portal, free_team):
+        pending = self._read_pending(portal)
+        if pending:
+            der = certificate_der_for_key(pending, portal.list_certificates())
+            if der and self._lasts(der):
+                self._save(portal, pending, der)
+                return pending, der
         key, csr = portal.generate_csr()
-        machine_id = self.machine_id()
+        machine_id = self.machine_id(portal)
+        # Kept before asking: if the answer is lost, the certificate is not.
+        self._write(self._path(portal, "pending"), self._pem(key))
         try:
             created = portal.submit_csr(csr, machine_id, MACHINE_NAME)
         except Exception as error:
             if not is_certificate_limit(error):
                 raise
             entries = portal.list_certificates()
-            ours = sorted((e for e in entries if self._ours(e, free_team)),
+            ours = sorted((e for e in entries if self._ours(portal, e, free_team)),
                           key=lambda e: str(e.get("dateCreated", "")))
             if not ours:
-                raise CertificateLimitError(portal.team_id, describe(entries)) from error
+                choices = describe(entries)
+                if not choices:
+                    raise RuntimeError(
+                        "Apple is still handling an earlier certificate request for your "
+                        "account. Try the install again in a few minutes.") from error
+                raise CertificateLimitError(portal.team_id, choices) from error
             portal.revoke_certificate(ours[0].get("serialNumber") or ours[0].get("serialNum"))
             created = portal.submit_csr(csr, machine_id, MACHINE_NAME)
         der = (certificate_der_for_key(key, [created])
@@ -221,6 +250,8 @@ def describe(entries):
         machine = e.get("machineName") or ""
         if machine == LEGACY_MACHINE_NAME:
             machine = "Botflow Companion (older version)"
+        elif machine == MACHINE_NAME:
+            machine = "Botflow Companion on another computer"
         cert = _load(e.get("certContent"))
         out.append({
             "serialNumber": str(serial),
@@ -247,6 +278,8 @@ def profile_problem(profile, cert_der, udid):
     created, expires = data.get("CreationDate"), data.get("ExpirationDate")
     if created and expires:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if now >= expires:
+            return "it has expired"
         # Free profiles last 7 days: an install should get close to all of them.
         margin = min(timedelta(days=30), (expires - created) * 6 / 7)
         if now + margin > expires:
