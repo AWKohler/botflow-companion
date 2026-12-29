@@ -128,6 +128,17 @@ _HTML = r"""<!DOCTYPE html>
     <div class="hint" id="acctNote"></div>
   </div>
 
+  <!-- Apple has no room for our certificate: the user picks one to replace -->
+  <div class="card hidden" id="certCard">
+    <h2>Choose a certificate to replace</h2>
+    <div class="hint" style="margin-top:0">Your Apple account has reached its limit of development
+      certificates. Replacing one can stop apps that were installed with it from opening until
+      they are installed again. Apps on the App Store or TestFlight are not affected.</div>
+    <div id="certList"></div>
+    <div class="err" id="certErr"></div>
+  </div>
+  <div class="card hidden" id="certDone">Certificate removed. Go back to Botflow and choose Run on iPhone again.</div>
+
   <!-- Devices -->
   <div class="card" id="devCard">
     <h2>iPhone</h2>
@@ -136,7 +147,7 @@ _HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const API = "http://127.0.0.1:17321/botflow/v1";
+const API = "/botflow/v1";
 const $ = s => document.querySelector(s);
 async function api(path, opts){ const r = await fetch(API+path, opts); return r.json().catch(()=>({})); }
 async function post(path, body){ return api(path, {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})}); }
@@ -169,7 +180,38 @@ async function refresh(){
       ? "Free account: apps are signed for 7 days and you can keep up to 3 installed at once."
       : "";
   }
+  renderCertificates(h.certificateLimit);
   refreshDevices();
+}
+
+let certKey = null;
+function renderCertificates(limit){
+  show($("#certCard"), !!limit);
+  if(limit) show($("#certDone"), false);
+  // Redraw only when the list changes, so a button is not replaced mid-click.
+  const key = limit ? JSON.stringify(limit) : null;
+  if(key===certKey) return;
+  certKey = key;
+  $("#certErr").textContent = "";
+  const list = $("#certList"); list.textContent = "";
+  for(const c of (limit ? limit.certificates : [])){
+    const row = document.createElement("div"); row.className = "dev";
+    const text = document.createElement("div");
+    const name = document.createElement("div"); name.className = "nm"; name.textContent = c.name;
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = [c.machineName && "Made on: "+c.machineName, c.expires && "Expires "+c.expires].filter(Boolean).join(" · ");
+    text.append(name, meta);
+    const btn = document.createElement("button"); btn.className = "ghost"; btn.style.marginLeft = "auto";
+    btn.textContent = "Replace";
+    btn.onclick = async ()=>{
+      if(btn.dataset.sure!=="1"){ btn.dataset.sure="1"; btn.textContent="Confirm replace"; return; }
+      btn.disabled = true; btn.textContent = "Replacing…";
+      let r; try { r = await post("/certificates/replace", {serialNumber:c.serialNumber}); } catch(e){ r = {}; }
+      if(r.ok){ await refresh(); show($("#certDone"), true); }
+      else { $("#certErr").textContent = r.error||"Could not replace it. Try again."; btn.disabled=false; btn.dataset.sure=""; btn.textContent="Replace"; }
+    };
+    row.append(text, btn); list.append(row);
+  }
 }
 
 async function refreshDevices(){

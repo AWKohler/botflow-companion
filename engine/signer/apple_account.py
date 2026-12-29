@@ -33,6 +33,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from signing_identity import SigningIdentityStore, profile_problem
+
 try:
     import requests
     import urllib3
@@ -843,6 +845,14 @@ class AppleAuth:
 
 # ─── Apple Developer Portal API ──────────────────────────────────────────────
 
+class PortalError(Exception):
+    """An error Apple's developer portal answered with, and its result code."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(f"Developer Portal error ({code}): {message}")
+
+
 class DeveloperPortal:
     """
     Interface to Apple's Developer Portal API.
@@ -852,6 +862,7 @@ class DeveloperPortal:
     def __init__(self, auth: AppleAuth):
         self.auth = auth
         self.team_id: Optional[str] = None
+        self.team_is_free = False
 
     def _request(self, action: str, params: dict = None,
                  device_type: str = "ios") -> dict:
@@ -909,7 +920,7 @@ class DeveloperPortal:
             rm = result.get("resultString", "")
             ue = result.get("userString", rm)
             print(f"[!] Dev Portal raw response: {dict(list(result.items())[:10])}")
-            raise Exception(f"Developer Portal error ({rc}): {ue}")
+            raise PortalError(rc, ue)
 
         return result
 
@@ -949,18 +960,21 @@ class DeveloperPortal:
             for t in teams:
                 if t["teamId"] == team_id:
                     self.team_id = team_id
+                    self.team_is_free = self._team_is_free(t)
                     print(f"[+] Selected team: {t.get('name', team_id)}")
                     return team_id
             raise Exception(f"Team {team_id} not found")
 
         if len(teams) == 1:
             self.team_id = teams[0]["teamId"]
+            self.team_is_free = self._team_is_free(teams[0])
             print(f"[+] Team: {teams[0].get('name', '')} ({self.team_id})")
             return self.team_id
 
         paid = [t for t in teams if not self._team_is_free(t)]
         chosen = paid[0] if paid else teams[0]
         self.team_id = chosen["teamId"]
+        self.team_is_free = self._team_is_free(chosen)
         print(f"[+] Selected {'paid' if paid else 'free'} team: "
               f"{chosen.get('name','')} ({self.team_id})")
         return self.team_id
@@ -1010,15 +1024,14 @@ class DeveloperPortal:
         csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode()
         return private_key, csr_pem
 
-    def submit_csr(self, csr_pem: str) -> dict:
+    def submit_csr(self, csr_pem: str, machine_id: str, machine_name: str) -> dict:
         """Submit CSR and get development certificate."""
-        machine_id = str(uuid.uuid4()).upper()
         print("[*] Submitting CSR for development certificate...")
 
         r = self._request("submitDevelopmentCSR.action", {
             "teamId": self.team_id,
             "machineId": machine_id,
-            "machineName": "IOSSandboxExplorer",
+            "machineName": machine_name,
             "csrContent": csr_pem,
         })
 
@@ -1107,8 +1120,8 @@ class DeveloperPortal:
                 return app_id
         return {}
 
-    def download_provisioning_profile(self, app_id_id: str) -> bytes:
-        """Download provisioning profile. Returns raw .mobileprovision data."""
+    def download_provisioning_profile(self, app_id_id: str) -> tuple:
+        """Returns (raw .mobileprovision data, Apple's id for the profile)."""
         print("[*] Downloading provisioning profile...")
         r = self._request("downloadTeamProvisioningProfile.action", {
             "teamId": self.team_id,
@@ -1122,8 +1135,13 @@ class DeveloperPortal:
 
         # encodedProfile is raw bytes (already decoded from plist data)
         if isinstance(encoded, bytes):
-            return encoded
-        return base64.b64decode(encoded)
+            return encoded, profile_data.get("provisioningProfileId")
+        return base64.b64decode(encoded), profile_data.get("provisioningProfileId")
+
+    def delete_provisioning_profile(self, profile_id: str):
+        self._request("deleteProvisioningProfile.action", {
+            "teamId": self.team_id, "provisioningProfileId": profile_id,
+        })
 
 
 # ─── Full Apple Signing Pipeline ─────────────────────────────────────────────
@@ -1140,7 +1158,8 @@ class AppleSigner:
       7. Download provisioning profile
       8. Sign IPA (via zsign)
     
-    Credentials are NEVER stored to disk.
+    The Apple ID password is NEVER stored to disk. The signing certificate and
+    its private key are (signing_identity.py), so installs can share them.
     """
 
     def __init__(self, anisette_url: str = DEFAULT_ANISETTE_URL):
@@ -1161,6 +1180,7 @@ class AppleSigner:
         self.auth = AppleAuth(self.anisette)
         self.portal: Optional[DeveloperPortal] = None
         self._private_key = None
+        self.identities = SigningIdentityStore()
 
     def login(self, apple_id: str, password: str) -> bool:
         """
@@ -1229,6 +1249,26 @@ class AppleSigner:
         self.portal = DeveloperPortal(self.auth)
         return True
 
+    def _usable_profile(self, app_id_id: str, cert_der: bytes, udid: str) -> bytes:
+        """The team profile for this app, made anew if Apple hands back one that
+        lacks the certificate or device, or is close to expiring."""
+        profile, profile_id = self.portal.download_provisioning_profile(app_id_id)
+        problem = profile_problem(profile, cert_der, udid)
+        if problem and profile_id:
+            print(f"[*] Renewing provisioning profile: {problem}")
+            try:
+                self.portal.delete_provisioning_profile(profile_id)
+            except PortalError as e:
+                # Free profiles cannot be deleted; Apple renews them on download.
+                print(f"[*] Could not delete the old profile: {e}")
+            profile, _ = self.portal.download_provisioning_profile(app_id_id)
+            problem = profile_problem(profile, cert_der, udid)
+        # A short-lived profile still installs. The other problems do not.
+        if problem and problem != "it expires too soon":
+            raise RuntimeError(f"Apple's provisioning profile cannot be used: {problem}. "
+                               "Try the install again in a minute.")
+        return profile
+
     def provision(self, udid: str, bundle_id: str, app_name: str) -> tuple:
         """
         Provision device and app for signing.
@@ -1245,78 +1285,9 @@ class AppleSigner:
         # Register device
         self.portal.register_device(app_name + " Device", udid)
 
-        # Generate key pair + CSR, then request a cert. We only revoke an
-        # existing cert if Apple says we're AT THE LIMIT (free accounts allow
-        # exactly 1 dev cert). On a paid account there's no 1-cert limit, so
-        # revoking unconditionally would needlessly nuke the user's Xcode cert
-        # on every install — avoid that by revoking only on the limit error.
-        self._private_key, csr_pem = self.portal.generate_csr()
-        try:
-            cert_info = self.portal.submit_csr(csr_pem)
-        except Exception as e:
-            msg = str(e).lower()
-            at_limit = ("maximum" in msg or "limit" in msg or "already have"
-                        in msg or "pending" in msg or "7460" in msg)
-            if not at_limit:
-                raise
-            certs = self.portal.list_certificates()
-            if certs:
-                print(f"[!] At certificate limit — revoking {len(certs)} cert(s) and retrying...")
-                for cert in sorted(certs, key=lambda c: c.get("dateCreated", "")):
-                    self.portal.revoke_certificate(cert["serialNumber"])
-            cert_info = self.portal.submit_csr(csr_pem)
-
-        # Decode certContent — may be bytes (DER) or base64 string
-        def _decode_cert(raw):
-            if not raw:
-                return None
-            if isinstance(raw, bytes):
-                return raw
-            if isinstance(raw, str):
-                import base64 as _b64
-                try:
-                    return _b64.b64decode(raw)
-                except Exception:
-                    pass
-            return None
-
-        cert_der = _decode_cert(cert_info.get("certContent"))
-        if os.environ.get("DEBUG_GSA"):
-            print(f"[dbg] submit_csr certContent: {type(cert_info.get('certContent')).__name__}, "
-                  f"len={len(cert_info.get('certContent', b''))}")
-
-        if not cert_der:
-            # fallback: list certs and match by public key
-            import time as _time
-            _time.sleep(1)
-            certs = self.portal.list_certificates()
-            if os.environ.get("DEBUG_GSA"):
-                print(f"[dbg] list_certificates returned {len(certs)} cert(s)")
-            # Try to find the cert that matches our private key
-            from cryptography import x509 as _x509
-            our_pub = self._private_key.public_key().public_bytes(
-                serialization.Encoding.DER,
-                serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
-            for c in reversed(certs):  # newest last
-                raw = _decode_cert(c.get("certContent"))
-                if not raw:
-                    continue
-                try:
-                    loaded = _x509.load_der_x509_certificate(raw)
-                    cpub = loaded.public_key().public_bytes(
-                        serialization.Encoding.DER,
-                        serialization.PublicFormat.SubjectPublicKeyInfo,
-                    )
-                    if cpub == our_pub:
-                        cert_der = raw
-                        print(f"[+] Matched cert by public key")
-                        break
-                except Exception:
-                    pass
-            if not cert_der and certs:
-                cert_der = _decode_cert(certs[-1].get("certContent"))
-                print(f"[!] Using latest cert (no key match found)")
+        # The saved certificate when it is still good, otherwise a new one.
+        self._private_key, cert_der = self.identities.obtain(
+            self.portal, self.portal.team_is_free)
 
         # Create (or reuse) the App ID — add_app_id falls back to a team-unique
         # identifier when the requested one is taken globally.
@@ -1326,7 +1297,7 @@ class AppleSigner:
             raise Exception(f"Could not find appIdId for {actual_bundle_id}")
 
         # Download provisioning profile
-        profile_bytes = self.portal.download_provisioning_profile(app_id_id)
+        profile_bytes = self._usable_profile(app_id_id, cert_der, udid)
 
         # Export private key as PEM
         private_key_pem = self._private_key.private_bytes(

@@ -54,12 +54,21 @@ from urllib.parse import urlparse, parse_qs
 # Vendored signer (apple_account.py + native anisette helper live next to us).
 sys.path.insert(0, str(Path(__file__).parent / "signer"))
 import apple_account  # noqa: E402  (AppleSigner, DeveloperPortal, ...)
+import signing_identity  # noqa: E402
 import device_backend as dev  # noqa: E402  (cross-platform device ops)
 import ui  # noqa: E402  (the companion window HTML)
 
 HOST = "127.0.0.1"
 PORT = 17321
 APP_NAME = "Botflow Companion"
+
+# Web pages that may use this API. Requests without an Origin come from the
+# native app or this machine's own tools. The control panel is served by the
+# engine itself.
+_OWN_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+_WEB_ORIGINS = {"https://botflow.io", "https://www.botflow.io", "https://new.botflow.io"}
+_WEB_ORIGINS.update(o.strip() for o in os.environ.get("BOTFLOW_SIMULATOR_ORIGINS", "").split(",")
+                    if o.strip())
 
 # Persist the Apple auth session so the user doesn't have to re-sign-in on every
 # daemon/app restart. Tokens still expire on Apple's side; restore is best-effort
@@ -80,6 +89,8 @@ SESSION = {
     "_pending_signer": None,
     "_pending_password": None,
     "_pending_2fa_type": None,
+    # Set when Apple has no room for our certificate: {teamId, certificates}.
+    "certificateLimit": None,
 }
 JOBS = {}  # jobId -> { jobId, state, message, error, logs[] }
 
@@ -419,6 +430,8 @@ def run_install(job_id, device_id, ipa_url, ipa_path):
         emit_event("progress", "Signing build", "Signing the app for your iPhone…", job_id)
         signed = str(work / "signed.ipa")
         signer.sign_ipa(ipa_path, output_path=signed, udid=device_id)
+        with _lock:
+            SESSION["certificateLimit"] = None
         # sign_ipa raises on failure, but belt-and-braces: never hand a file
         # that was never written to the device installer.
         if not Path(signed).exists():
@@ -500,6 +513,11 @@ def run_install(job_id, device_id, ipa_url, ipa_path):
                  message="Installed" + (" and launched." if launched else "."))
         emit_event("success", "Installed on iPhone",
                    "Your app is on your iPhone" + (" and launched." if launched else "."), job_id)
+    except signing_identity.CertificateLimitError as e:
+        with _lock:
+            SESSION["certificateLimit"] = {"teamId": e.team_id, "certificates": e.certificates}
+        _set_job(job_id, state="failed", error=str(e), code="certificateLimit")
+        emit_event("error", "Choose a certificate to replace", str(e), job_id)
     except Exception as e:
         traceback.print_exc()
         _set_job(job_id, state="failed", error=str(e))
@@ -512,6 +530,19 @@ def _bundle_id_of(ipa_path):
         return signer._get_bundle_id_from_ipa(ipa_path)
     except Exception:
         return None
+
+
+def replace_certificate(serial):
+    """Revoke the certificate the user picked in the control panel."""
+    with _lock:
+        limit, signer = SESSION["certificateLimit"], SESSION["signer"]
+    if not limit or not signer or serial not in [c["serialNumber"] for c in limit["certificates"]]:
+        raise ValueError("That certificate is no longer waiting to be replaced. Run the install again.")
+    portal = apple_account.DeveloperPortal(signer.auth)
+    portal.select_team(limit["teamId"])
+    portal.revoke_certificate(serial)
+    with _lock:
+        SESSION["certificateLimit"] = None
 
 
 def start_install(device_id, ipa_url, ipa_path):
@@ -531,12 +562,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _cors(self):
-        origin = self.headers.get("Origin", "*")
-        self.send_header("Access-Control-Allow-Origin", origin)
+        origin = self.headers.get("Origin")
+        if origin in _OWN_ORIGINS | _WEB_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "content-type, accept")
         self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _allowed(self):
+        """Refuse other websites, and other names pointed at this address."""
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        if (f"http://{host}" in _OWN_ORIGINS
+                and (origin is None or origin in _OWN_ORIGINS | _WEB_ORIGINS)):
+            return True
+        self._json(403, {"error": "This page may not use Botflow Companion."})
+        return False
 
     def _json(self, status, body):
         payload = json.dumps(body).encode()
@@ -557,6 +599,8 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_OPTIONS(self):
+        if not self._allowed():
+            return
         self.send_response(204)
         self._cors()
         self.end_headers()
@@ -571,6 +615,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        if not self._allowed():
+            return
         p = urlparse(self.path).path
         try:
             # The companion window UI (rendered by pywebview; also usable in a browser).
@@ -598,6 +644,7 @@ class Handler(BaseHTTPRequestHandler):
                     "loggedIn": SESSION["signer"] is not None,
                     "appleId": SESSION["appleId"], "team": SESSION["team"],
                     "accountType": SESSION["accountType"],
+                    "certificateLimit": SESSION["certificateLimit"],
                 })
             if p == "/botflow/v1/devices":
                 return self._json(200, {"devices": list_devices()})
@@ -624,6 +671,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": str(e)})
 
     def do_POST(self):
+        if not self._allowed():
+            return
         p = urlparse(self.path).path
         body = self._body()
         try:
@@ -644,6 +693,12 @@ class Handler(BaseHTTPRequestHandler):
                     _SESSION_PATH.unlink(missing_ok=True)
                 except Exception:
                     pass
+                return self._json(200, {"ok": True})
+            if p == "/botflow/v1/certificates/replace":
+                # Only a click in the control panel, never a web page's request.
+                if self.headers.get("Origin") not in _OWN_ORIGINS:
+                    return self._json(403, {"error": "Use Botflow Companion's control panel."})
+                replace_certificate(str(body.get("serialNumber") or ""))
                 return self._json(200, {"ok": True})
             if p == "/botflow/v1/devmode/enable":
                 if not body.get("deviceId"):
