@@ -96,10 +96,9 @@ def readiness():
     """Return {ok, backend, missing:[...], hint}. Never raises."""
     if IS_MAC:
         # The command-line tools alone do not include devicectl.
-        try:
-            ok = _run(["xcrun", "-f", "devicectl"], timeout=15).returncode == 0
-        except ToolMissing:
-            ok = False
+        # Look for the file: on a Mac without any developer tools, xcrun puts up
+        # a system dialog, and this is asked every few seconds.
+        ok = _mac_ready()
         return {
             "ok": ok,
             "backend": "devicectl",
@@ -109,7 +108,11 @@ def readiness():
                 "it once. If you have it already, choose it in Xcode, Settings, Locations."),
         }
     if IS_WIN:
-        missing = [t for t in ("idevice_id", "ideviceinstaller") if not _tool(t)]
+        missing = [t for t in ("idevice_id", "ideviceinfo", "ideviceinstaller")
+                   if not _tool(t)]
+        from apple_account import _find_zsign
+        if not _find_zsign():
+            missing.append("zsign")
         # Apple Mobile Device Support driver presence (best-effort).
         amds = Path(r"C:\Program Files\Common Files\Apple\Mobile Device Support").exists()
         if not amds:
@@ -118,11 +121,20 @@ def readiness():
         if "apple-mobile-device-support" in missing:
             hint = "Install Apple Mobile Device Support (comes with iTunes) so Windows can see your iPhone over USB."
         elif missing:
-            hint = "libimobiledevice tools are missing from this build."
+            hint = ("Parts of Botflow Companion are missing. Download it again from "
+                    "Botflow and reinstall it.")
         return {"ok": not missing, "backend": "libimobiledevice",
                 "missing": missing, "hint": hint}
     return {"ok": False, "backend": "none", "missing": ["unsupported-os"],
             "hint": "This OS isn't supported yet."}
+
+
+def _mac_ready():
+    try:
+        r = _run(["xcode-select", "-p"], timeout=15)
+    except ToolMissing:
+        return False
+    return r.returncode == 0 and (Path(r.stdout.strip()) / "usr/bin/devicectl").exists()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -141,6 +153,8 @@ def _device_type(platform_, dev_type):
 
 
 def _list_devices_mac():
+    if not _mac_ready():
+        return []
     out = Path(tempfile.mkdtemp(prefix="botflow-companion-")) / "devs.json"
     subprocess.run(
         ["xcrun", "devicectl", "list", "devices", "--json-output", str(out)],
@@ -259,12 +273,19 @@ def launch(udid, bundle_id, timeout=60):
                      "--device", udid, bundle_id], timeout=timeout)
     if IS_WIN:
         # idevicedebug needs the DDI mounted + Developer Mode on.
-        r = _run([_tool("idevicedebug"), "-u", udid, "run", bundle_id],
-                 timeout=timeout)
-        # It stays attached while the app runs, so running out of time is success.
-        if r.returncode == TIMED_OUT:
-            r.returncode = 0
-        return r
+        # It stays attached while the app runs, and the iPhone closes the app when
+        # it goes away. So leave it, and see whether it is still there shortly.
+        tool = _tool("idevicedebug")
+        if not tool:
+            raise ToolMissing("idevicedebug")
+        proc = subprocess.Popen([tool, "-u", udid, "run", bundle_id], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=_NO_WINDOW)
+        try:
+            code = proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            code = 0
+        return subprocess.CompletedProcess(proc.args, code, "", "")
     raise ToolMissing("device-backend")
 
 

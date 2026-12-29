@@ -214,10 +214,19 @@ def _save_session(signer, apple_id, team, account_type):
         log(f"session save failed (non-fatal): {e}")
 
 
+def _keep_restoring_session():
+    """Companion often starts before the network is up. Don't make the user sign
+    in again over that."""
+    for _ in range(40):
+        if SESSION["signer"] is not None or _restore_session():
+            return
+        time.sleep(15)
+
+
 def _restore_session():
-    """Best-effort: rebuild a logged-in signer from the saved tokens."""
+    """Rebuild a logged-in signer from the saved tokens. False: worth another try."""
     if not _SESSION_PATH.exists():
-        return
+        return True
     try:
         d = json.loads(_SESSION_PATH.read_text())
         signer = apple_account.AppleSigner()
@@ -228,11 +237,13 @@ def _restore_session():
         auth.session_key = base64.b64decode(sk) if sk else None
         auth.cookie = base64.b64decode(ck) if ck else None
         if not (auth.adsid and auth.idms_token and auth.session_key and auth.cookie):
-            return
+            return True
         auth.get_xcode_token()  # validates the tokens are still good
         signer.portal = apple_account.DeveloperPortal(auth)
         team, account_type = _extract_team(signer)
         with _lock:
+            if SESSION["signer"] is not None or not _SESSION_PATH.exists():
+                return True  # the user signed in, or out, meanwhile
             SESSION["signer"] = signer
             SESSION["appleId"] = d.get("appleId")
             SESSION["team"] = team or d.get("team")
@@ -244,9 +255,14 @@ def _restore_session():
                               SESSION["team"], account_type)
             except Exception:
                 pass
-        log(f"restored Apple session for {d.get('appleId')} (account={SESSION['accountType']})")
-    except Exception as e:
+        log(f"restored Apple session (account={SESSION['accountType']})")
+        return True
+    except (apple_account.SessionExpired, ValueError) as e:
         log(f"session restore failed (will need re-login): {e}")
+        return True
+    except Exception as e:
+        log(f"session restore failed (will try again): {e}")
+        return False
 
 
 def _finalize_login(signer, apple_id):
@@ -325,12 +341,21 @@ def _job_log(job_id, line):
 
 def _download(url, dest):
     import requests
-    with requests.get(url, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        content_type = (r.headers.get("content-type") or "").split(";")[0].strip()
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1 << 16):
-                f.write(chunk)
+    # requests puts the address, and so the download token, in its errors. Raise
+    # our own outside the except block, so that no traceback carries them.
+    problem = None
+    try:
+        with requests.get(url, stream=True, timeout=120) as r:
+            if r.status_code >= 400:
+                problem = f"Botflow did not hand over the build ({r.status_code})."
+            content_type = (r.headers.get("content-type") or "").split(";")[0].strip()
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1 << 16):
+                    f.write(chunk)
+    except requests.RequestException as e:
+        problem = f"The build could not be downloaded ({type(e).__name__})."
+    if problem:
+        raise RuntimeError(problem + " Check your connection, then install again.")
     # A 200 response isn't enough: an expired/invalid download token can return
     # an HTML or JSON error page, which would only fail much later as an opaque
     # device install error. An IPA is a zip, so it must start with "PK".
@@ -346,11 +371,15 @@ def _download(url, dest):
 
 # What iOS says when a free account already has its 3 apps on the device. Only
 # this text: ApplicationVerificationFailed alone covers every signing problem.
-_FREE_LIMIT_MARKER = "maximum number of installed apps using a free developer profile"
+_FREE_LIMIT_MARKERS = (
+    "maximum number of installed apps using a free developer profile",
+    "maximum number of apps for free development profiles",
+    "0xe8008021",
+)
 
 
 def _is_free_limit_error(text):
-    return _FREE_LIMIT_MARKER in (text or "")
+    return any(m in (text or "").lower() for m in _FREE_LIMIT_MARKERS)
 
 
 def _install_error(text):
@@ -401,14 +430,25 @@ def _account_type_from_ipa(signed_ipa):
     return None
 
 
-def run_install(job_id, device_id, ipa_url, ipa_path):
+class AccountChanged(Exception):
+    def __init__(self):
+        super().__init__("You switched Apple accounts in Botflow Companion. Install again to "
+                         "use the new one.")
+
+
+def _still_signed_in(signer):
+    """An install belongs to the account it was asked for with."""
+    if SESSION["signer"] is not signer:
+        raise AccountChanged()
+
+
+def run_install(job_id, device_id, ipa_url, ipa_path, signer):
     with _install_lock:
-        _run_install(job_id, device_id, ipa_url, ipa_path)
+        _run_install(job_id, device_id, ipa_url, ipa_path, signer)
 
 
-def _run_install(job_id, device_id, ipa_url, ipa_path):
+def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
     work = Path(tempfile.mkdtemp(prefix="botflow-install-"))
-    signer = SESSION["signer"]
     try:
         emit_event("info", "Run on iPhone", "Starting install…", job_id)
         if not signer:
@@ -417,6 +457,7 @@ def _run_install(job_id, device_id, ipa_url, ipa_path):
             emit_event("error", "Not signed in", "Sign in to Apple in Botflow Companion first.", job_id)
             return
 
+        _still_signed_in(signer)
         # Apple's token lasts for hours and Companion runs for weeks.
         signer.auth.get_xcode_token()
 
@@ -435,6 +476,7 @@ def _run_install(job_id, device_id, ipa_url, ipa_path):
         _job_log(job_id, "signing (provision + re-sign) with Apple ID")
         emit_event("progress", "Signing build", "Signing the app for your iPhone…", job_id)
         signed = str(work / "signed.ipa")
+        _still_signed_in(signer)
         signer.sign_ipa(ipa_path, output_path=signed, udid=device_id)
         with _lock:
             if SESSION["signer"] is signer:
@@ -487,9 +529,15 @@ def _run_install(job_id, device_id, ipa_url, ipa_path):
         # Try to launch; first launch needs the user to Trust the dev cert.
         launched = False
         if bundle_id:
-            lr = dev.launch(device_id, bundle_id)
+            try:
+                lr = dev.launch(device_id, bundle_id)
+            except dev.ToolMissing as e:  # it is installed all the same
+                lr = subprocess.CompletedProcess([], 1, "", f"{e} is missing")
             launched = lr.returncode == 0 and "RequestDenied" not in (lr.stderr or "")
-            if not launched and ("not been explicitly trusted" in (lr.stderr or "") or "RequestDenied" in (lr.stderr or "")):
+            # The Windows tools don't say why; with a free account it is nearly always this.
+            if not launched and ("not been explicitly trusted" in (lr.stderr or "")
+                                 or "RequestDenied" in (lr.stderr or "")
+                                 or (dev.IS_WIN and SESSION.get("accountType") == "free")):
                 _set_job(
                     job_id, state="succeeded",
                     message="Installed. Trust the developer on your iPhone to launch: "
@@ -540,11 +588,11 @@ def replace_certificate(serial):
             SESSION["certificateLimit"] = None
 
 
-def start_install(device_id, ipa_url, ipa_path):
+def start_install(device_id, ipa_url, ipa_path, signer):
     job_id = str(uuid.uuid4())
     _set_job(job_id, state="queued", message="Queued")
     threading.Thread(
-        target=run_install, args=(job_id, device_id, ipa_url, ipa_path), daemon=True
+        target=run_install, args=(job_id, device_id, ipa_url, ipa_path, signer), daemon=True
     ).start()
     return job_id
 
@@ -706,9 +754,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/botflow/v1/install":
                 if not body.get("deviceId"):
                     return self._json(400, {"error": "deviceId required"})
-                if SESSION["signer"] is None:
+                signer = SESSION["signer"]
+                if signer is None:
                     return self._json(401, {"error": "Sign in to your Apple ID in Botflow Companion first."})
-                job_id = start_install(body["deviceId"], body.get("ipaUrl"), body.get("ipaPath"))
+                job_id = start_install(body["deviceId"], body.get("ipaUrl"), body.get("ipaPath"), signer)
                 return self._json(200, {"jobId": job_id, "state": "queued"})
             return self._json(404, {"error": "not found"})
         except Exception as e:
@@ -746,7 +795,8 @@ def main():
     except OSError:
         log("port already in use — another companion engine is running; exiting")
         return
-    _restore_session()  # bring back a prior login if the tokens are still valid
+    # Bring back a prior login if the tokens are still valid.
+    threading.Thread(target=_keep_restoring_session, daemon=True).start()
     log(f"{APP_NAME} engine on http://{HOST}:{PORT}")
     log("health/devices ready; auth+install live (sign-in required for install)")
     srv.serve_forever()

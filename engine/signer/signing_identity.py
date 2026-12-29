@@ -5,9 +5,7 @@ both are kept, per Apple team and account, and used again for every install.
 Requesting a new certificate each time fills the account's small allowance.
 
 Certificates are revoked in two cases only:
-  * it is certainly ours: made by this copy of Companion for this account, or,
-    on a free personal team (which has exactly one member), by an old version
-    that did not keep its keys;
+  * it was made by this copy of Companion for this account;
   * the user picked it, after CertificateLimitError told them there is no room.
 Apps signed with a revoked certificate can stop opening until reinstalled.
 """
@@ -23,8 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 MACHINE_NAME = "Botflow Companion"
-# What versions up to 1.1.0 called themselves. They threw their keys away, so
-# nothing can sign with these certificates any more.
+# What versions up to 1.1.0 called themselves.
 LEGACY_MACHINE_NAME = "IOSSandboxExplorer"
 
 # Held while certificates are requested, revoked or saved.
@@ -185,12 +182,10 @@ class SigningIdentityStore:
         margin = min(timedelta(days=7), (end - start) / 7)
         return datetime.now(timezone.utc) + margin < end
 
-    def _ours(self, portal, entry, free_team):
-        if str(entry.get("machineId") or "").upper() == self.machine_id(portal):
-            return True
-        return free_team and entry.get("machineName") == LEGACY_MACHINE_NAME
+    def _ours(self, portal, entry):
+        return str(entry.get("machineId") or "").upper() == self.machine_id(portal)
 
-    def obtain(self, portal, free_team):
+    def obtain(self, portal):
         """The (private_key, cert_der) to sign with; a new one only when needed."""
         with lock:
             saved = self._read(portal)
@@ -201,16 +196,18 @@ class SigningIdentityStore:
                 if any(_entry_serial(e) == serial for e in portal.list_certificates()):
                     print("[+] Using the saved development certificate")
                     return saved
-            return self._create(portal, free_team)
+            return self._create(portal)
 
-    def _create(self, portal, free_team):
+    def _create(self, portal):
         pending = self._read_pending(portal)
         if pending:
             der = certificate_der_for_key(pending, portal.list_certificates())
             if der and self._lasts(der):
                 self._save(portal, pending, der)
                 return pending, der
-        key, csr = portal.generate_csr()
+        # Ask again with the same key: Apple's list can lag behind, and a
+        # certificate that turns up later is only of use to the key it is for.
+        key, csr = portal.generate_csr(pending)
         machine_id = self.machine_id(portal)
         # Kept before asking: if the answer is lost, the certificate is not.
         self._write(self._path(portal, "pending"), self._pem(key))
@@ -220,7 +217,7 @@ class SigningIdentityStore:
             if not is_certificate_limit(error):
                 raise
             entries = portal.list_certificates()
-            ours = sorted((e for e in entries if self._ours(portal, e, free_team)),
+            ours = sorted((e for e in entries if self._ours(portal, e)),
                           key=lambda e: str(e.get("dateCreated", "")))
             if not ours:
                 choices = describe(entries)

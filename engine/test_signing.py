@@ -9,10 +9,11 @@ import stat
 import sys
 import tempfile
 import threading
+import traceback
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,72 +80,64 @@ class IdentityTests(unittest.TestCase):
 
     def test_second_install_reuses_the_certificate_after_a_restart(self):
         portal = Portal()
-        first = self.store.obtain(portal, False)
-        second = si.SigningIdentityStore(self.store.directory).obtain(portal, False)
+        first = self.store.obtain(portal)
+        second = si.SigningIdentityStore(self.store.directory).obtain(portal)
         self.assertEqual(first[1], second[1])
         self.assertEqual((portal.submits, portal.revoked), (1, []))
 
     def test_files_are_private(self):
-        self.store.obtain(Portal(), False)
+        self.store.obtain(Portal())
         for f in self.store.directory.iterdir():
             self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o600)
 
     def test_revoked_elsewhere_makes_a_new_one(self):
         portal = Portal()
-        first = self.store.obtain(portal, False)
+        first = self.store.obtain(portal)
         portal.certs.clear()
-        self.assertNotEqual(first[1], self.store.obtain(portal, False)[1])
+        self.assertNotEqual(first[1], self.store.obtain(portal)[1])
 
     def test_unreadable_list_does_not_make_a_new_one(self):
         portal = Portal(limit=5)
-        self.store.obtain(portal, False)
+        self.store.obtain(portal)
         def down(): raise OSError("offline")
         portal.list_certificates = down
         with self.assertRaises(OSError):
-            self.store.obtain(portal, False)
+            self.store.obtain(portal)
         self.assertEqual(portal.submits, 1)
 
     def test_damaged_file_replaces_only_our_own_certificate(self):
         portal = Portal(limit=2)
         portal.foreign()
-        self.store.obtain(portal, False)
+        self.store.obtain(portal)
         ours = portal.certs[1]["serialNumber"]
         next(self.store.directory.glob("TEAM*.json")).write_text("{")
-        self.store.obtain(portal, False)
+        self.store.obtain(portal)
         self.assertEqual(portal.revoked, [ours])
 
     def test_expiring_certificate_is_renewed(self):
         portal = Portal()
-        first = self.store.obtain(portal, False)
+        first = self.store.obtain(portal)
         path = self.store._path(portal)
         real, si.datetime = si.datetime, SimpleNamespace(now=lambda tz: datetime.now(tz) + timedelta(days=360))
         self.addCleanup(setattr, si, "datetime", real)
-        self.assertNotEqual(first[1], self.store.obtain(portal, False)[1])
+        self.assertNotEqual(first[1], self.store.obtain(portal)[1])
         self.assertTrue(path.exists())
 
     def test_limit_never_revokes_the_users_certificates(self):
-        for free in (True, False):
+        # Including those of older versions: an app may still depend on them.
+        for name in ("Someone's MacBook", si.LEGACY_MACHINE_NAME):
             portal = Portal()
-            serial = portal.foreign()
+            serial = portal.foreign(name)
             with self.assertRaises(si.CertificateLimitError) as caught:
-                self.store.obtain(portal, free)
+                self.store.obtain(portal)
             self.assertEqual(portal.revoked, [])
             self.assertEqual(caught.exception.certificates[0]["serialNumber"], serial)
 
-    def test_old_companion_certificate_is_replaced_on_free_teams_only(self):
-        portal = Portal()
-        serial = portal.foreign(si.LEGACY_MACHINE_NAME)
-        with self.assertRaises(si.CertificateLimitError):
-            self.store.obtain(portal, False)
-        self.assertEqual(portal.revoked, [])
-        self.store.obtain(portal, True)
-        self.assertEqual(portal.revoked, [serial])
-
     def test_companion_on_another_computer_is_offered_not_replaced(self):
         portal = Portal()
-        si.SigningIdentityStore(Path(self.dir.name) / "laptop").obtain(portal, True)
+        si.SigningIdentityStore(Path(self.dir.name) / "laptop").obtain(portal)
         with self.assertRaises(si.CertificateLimitError) as caught:
-            self.store.obtain(portal, True)
+            self.store.obtain(portal)
         self.assertEqual(portal.revoked, [])
         self.assertIn("another computer", caught.exception.certificates[0]["machineName"])
 
@@ -156,12 +149,27 @@ class IdentityTests(unittest.TestCase):
             raise OSError("connection reset")
         portal.submit_csr = lost
         with self.assertRaises(OSError):
-            self.store.obtain(portal, False)
+            self.store.obtain(portal)
         self.assertEqual(stat.S_IMODE(os.stat(self.store._path(portal, "pending")).st_mode), 0o600)
         portal.submit_csr = submit
-        self.assertEqual(self.store.obtain(portal, False)[1], portal.certs[0]["certContent"])
+        self.assertEqual(self.store.obtain(portal)[1], portal.certs[0]["certContent"])
         self.assertEqual((portal.submits, portal.revoked), (1, []))
         self.assertFalse(self.store._path(portal, "pending").exists())
+
+    def test_a_late_certificate_still_fits_the_key(self):
+        portal = Portal(limit=5)
+        submit = portal.submit_csr
+        asked = []
+        def lost(csr, *a):
+            asked.append(x509.load_pem_x509_csr(csr.encode()).public_key())
+            raise OSError("connection reset")
+        portal.submit_csr = lost
+        for _ in range(2):
+            with self.assertRaises(OSError):
+                self.store.obtain(portal)
+        self.assertEqual(asked[0], asked[1])
+        portal.submit_csr = submit
+        self.assertEqual(self.store.obtain(portal)[0].public_key(), asked[0])
 
     def test_other_errors_revoke_nothing(self):
         portal = Portal()
@@ -169,24 +177,24 @@ class IdentityTests(unittest.TestCase):
         def fail(*_): raise apple_account.PortalError(1100, "Your session has expired; rate limit")
         portal.submit_csr = fail
         with self.assertRaises(apple_account.PortalError):
-            self.store.obtain(portal, True)
+            self.store.obtain(portal)
         self.assertEqual(portal.revoked, [])
 
     def test_certificate_found_in_the_list_when_not_returned(self):
         portal = Portal()
         portal.content = False
-        key, der = self.store.obtain(portal, False)
+        key, der = self.store.obtain(portal)
         self.assertEqual(der, portal.certs[0]["certContent"])
 
     def test_two_installs_at_once_make_one_certificate(self):
         portal = Portal(limit=5)
-        threads = [threading.Thread(target=self.store.obtain, args=(portal, False)) for _ in range(4)]
+        threads = [threading.Thread(target=self.store.obtain, args=(portal,)) for _ in range(4)]
         [t.start() for t in threads]; [t.join() for t in threads]
         self.assertEqual(portal.submits, 1)
 
     def test_accounts_do_not_share_a_certificate(self):
-        a = self.store.obtain(Portal(), False)
-        b = self.store.obtain(Portal(adsid="colleague"), False)
+        a = self.store.obtain(Portal())
+        b = self.store.obtain(Portal(adsid="colleague"))
         self.assertNotEqual(a[1], b[1])
 
 
@@ -251,10 +259,6 @@ class AppleConnectionTests(unittest.TestCase):
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertEqual(len(context.get_ca_certs()), 1)
 
-    def test_only_apple_can_call_a_team_free(self):
-        free = apple_account.DeveloperPortal._team_is_marked_free
-        self.assertFalse(free({"teamId": "T"}))
-
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
@@ -277,14 +281,14 @@ class InstallTests(unittest.TestCase):
             setattr(target, name, value)
         self.addCleanup(companion.SESSION.update, signer=None, certificateLimit=None)
 
-    def install(self, token=lambda: None, sign=None):
+    def install(self, token=lambda: None, sign=None, signer=None):
         def write(ipa, output_path, udid):
             Path(output_path).write_bytes(b"PK")
-        signer = SimpleNamespace(auth=SimpleNamespace(get_xcode_token=token),
+        fake = SimpleNamespace(auth=SimpleNamespace(get_xcode_token=token),
                                  sign_ipa=sign or write, _get_bundle_id_from_ipa=lambda _: "com.x")
-        companion.SESSION["signer"] = signer
+        companion.SESSION["signer"] = fake
         companion.JOBS.pop("job", None)
-        companion.run_install("job", UDID, None, self.ipa)
+        companion.run_install("job", UDID, None, self.ipa, signer or fake)
         return companion.JOBS["job"]
 
     def test_success(self):
@@ -320,6 +324,34 @@ class InstallTests(unittest.TestCase):
         companion.SESSION["certificateLimit"] = None
         self.assertEqual(self.install(sign=sign)["code"], "certificateLimit")
         self.assertIsNone(companion.SESSION["certificateLimit"])
+
+    def test_a_queued_install_does_not_move_to_another_account(self):
+        def sign(*_, **__): self.fail("signed")
+        job = self.install(sign=sign, signer=object())
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("switched Apple accounts", job["error"])
+        self.assertIsNotNone(companion.SESSION["signer"])
+
+    def test_installed_counts_even_if_it_cannot_be_opened(self):
+        def launch(*_): raise companion.dev.ToolMissing("idevicedebug")
+        companion.dev.launch = launch
+        self.assertEqual(self.install()["state"], "succeeded")
+
+    def test_download_errors_do_not_carry_the_token(self):
+        class Refuse(BaseHTTPRequestHandler):
+            def do_GET(self): self.send_error(500)
+            def log_message(self, *a): pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Refuse)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/ipa?token=" + "s3" * 9
+        for _ in range(2):  # refused by the server, then no server at all
+            try:
+                companion._download(url, self.ipa)
+                self.fail("no error")
+            except RuntimeError:
+                self.assertNotIn("s3" * 9, traceback.format_exc())
+            if server:
+                server.shutdown(); server.server_close(); server = None
 
     def test_extensions_are_refused_before_apple_is_asked(self):
         with zipfile.ZipFile(self.ipa, "w") as z:

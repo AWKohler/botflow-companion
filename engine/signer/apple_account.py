@@ -93,6 +93,10 @@ class _AppleRootAdapter(HTTPAdapter):
     def proxy_manager_for(self, proxy, **kwargs):
         return super().proxy_manager_for(proxy, ssl_context=self._context(), **kwargs)
 
+    def send(self, request, **kwargs):
+        # REQUESTS_CA_BUNDLE would otherwise add its certificates to the one here.
+        return super().send(request, **{**kwargs, "verify": True})
+
     def cert_verify(self, conn, url, verify, cert):
         """Leave the context alone: requests would add its public bundle to it."""
         conn.cert_reqs = "CERT_REQUIRED"
@@ -864,11 +868,12 @@ class AppleAuth:
         ec = status.get("ec", -1)
         if ec != 0:
             em = status.get("em", "Unknown")
-            # -22421 is about the device data sent along, not the sign-in; no code
-            # at all is a broken answer. Neither is a reason to sign the user out.
-            if ec in (-1, -22421):
-                raise Exception(f"Apple could not confirm the sign-in just now (ec={ec}). "
-                                "Try again in a minute.")
+            # Only these are about the sign-in itself. Signing out costs the user
+            # their password and a code, so don't do it over anything else.
+            if ec not in (-20101, -22406, -20209):
+                raise Exception(f"Apple could not confirm your sign-in just now (ec={ec}). Try "
+                                "again in a minute. If it keeps happening, sign out and in "
+                                "again in Botflow Companion.")
             raise SessionExpired(f"App token request failed (ec={ec}): {em}")
 
         # Decrypt the encrypted token
@@ -926,8 +931,6 @@ class DeveloperPortal:
     def __init__(self, auth: AppleAuth):
         self.auth = auth
         self.team_id: Optional[str] = None
-        # Only when Apple says so; it decides what may be revoked unasked.
-        self.team_is_free = False
 
     def _request(self, action: str, params: dict = None,
                  device_type: str = "ios") -> dict:
@@ -999,12 +1002,7 @@ class DeveloperPortal:
 
     @staticmethod
     def _team_is_free(t) -> bool:
-        """Free rather than paid; without any membership information, free."""
-        return DeveloperPortal._team_is_marked_free(t) or not t.get("memberships")
-
-    @staticmethod
-    def _team_is_marked_free(t) -> bool:
-        """Apple says so: an Xcode personal team (fp22 / XCODE_FREE_USER)."""
+        """A free Xcode personal team (fp22 / XCODE_FREE_USER) vs a paid program."""
         roles = ((t.get("currentTeamMember") or {}).get("roles")) or []
         if any("FREE" in str(r).upper() for r in roles):
             return True
@@ -1013,7 +1011,7 @@ class DeveloperPortal:
                 return True
             if "free provisioning" in (m.get("name") or "").lower():
                 return True
-        return False
+        return not t.get("memberships")
 
     def select_team(self, team_id: str = None) -> str:
         """Select a team. When the Apple ID belongs to several, prefer the PAID
@@ -1030,21 +1028,18 @@ class DeveloperPortal:
             for t in teams:
                 if t["teamId"] == team_id:
                     self.team_id = team_id
-                    self.team_is_free = self._team_is_marked_free(t)
                     print(f"[+] Selected team: {t.get('name', team_id)}")
                     return team_id
             raise Exception(f"Team {team_id} not found")
 
         if len(teams) == 1:
             self.team_id = teams[0]["teamId"]
-            self.team_is_free = self._team_is_marked_free(teams[0])
             print(f"[+] Team: {teams[0].get('name', '')} ({self.team_id})")
             return self.team_id
 
         paid = [t for t in teams if not self._team_is_free(t)]
         chosen = paid[0] if paid else teams[0]
         self.team_id = chosen["teamId"]
-        self.team_is_free = self._team_is_marked_free(chosen)
         print(f"[+] Selected {'paid' if paid else 'free'} team: "
               f"{chosen.get('name','')} ({self.team_id})")
         return self.team_id
@@ -1071,7 +1066,7 @@ class DeveloperPortal:
         r = self._request("listDevices.action", {"teamId": self.team_id})
         return r.get("devices", [])
 
-    def generate_csr(self) -> tuple:
+    def generate_csr(self, private_key=None) -> tuple:
         """
         Generate RSA-2048 key pair and PKCS#10 CSR.
         Returns (private_key, csr_pem_string).
@@ -1080,7 +1075,7 @@ class DeveloperPortal:
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography import x509
 
-        private_key = _rsa.generate_private_key(
+        private_key = private_key or _rsa.generate_private_key(
             public_exponent=65537,
             key_size=2048,
         )
@@ -1363,7 +1358,7 @@ class AppleSigner:
 
         # The saved certificate when it is still good, otherwise a new one.
         self._private_key, cert_der = self.identities.obtain(
-            self.portal, self.portal.team_is_free)
+            self.portal)
 
         # Create (or reuse) the App ID — add_app_id falls back to a team-unique
         # identifier when the requested one is taken globally.
