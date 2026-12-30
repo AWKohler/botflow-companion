@@ -186,6 +186,15 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(self.store.obtain(portal)[1], portal.certs[0]["certContent"])
         self.assertEqual(portal.revoked, [])
 
+    def test_a_saved_certificate_missing_from_the_list_once_is_not_revoked(self):
+        portal = Portal()
+        first = self.store.obtain(portal)[1]
+        listed, answers = portal.list_certificates, [[]]
+        portal.list_certificates = lambda: answers.pop() if answers else listed()
+        self.assertEqual(self.store.obtain(portal)[1], first)
+        self.assertEqual(portal.revoked, [])
+        self.assertFalse(self.store._path(portal, "pending").exists())
+
     def test_other_errors_revoke_nothing(self):
         portal = Portal()
         portal.foreign(si.LEGACY_MACHINE_NAME)
@@ -347,6 +356,17 @@ class InstallTests(unittest.TestCase):
         self.assertIn("switched Apple accounts", job["error"])
         self.assertIsNotNone(companion.SESSION["signer"])
 
+    def test_signing_in_again_or_out_during_an_install(self):
+        old = SimpleNamespace(auth=SimpleNamespace(
+            adsid="me", get_xcode_token=lambda: self.fail("used the old sign-in")))
+        self.assertEqual(self.install(signer=old)["state"], "succeeded")
+        self.calls.clear()
+        def sign(_, output_path, udid):
+            Path(output_path).write_bytes(b"PK")
+            companion.SESSION["signer"] = None
+        self.assertEqual(self.install(sign=sign)["state"], "failed")
+        self.assertEqual(self.calls, [])
+
     def test_installed_counts_even_if_it_cannot_be_opened(self):
         for problem in (companion.dev.ToolMissing("idevicedebug"), OSError("a DLL is missing")):
             def launch(*_): raise problem
@@ -356,11 +376,15 @@ class InstallTests(unittest.TestCase):
     def test_the_saved_account_does_not_come_back_during_another_sign_in(self):
         self.saved.write_text(json.dumps({"appleId": "a@x", "adsid": "a", "idms_token": "t",
                                           "session_key": "aa==", "cookie": "aa=="}))
+        restored = []
+        def authenticate(*_):
+            restored.append(companion._restore_session())  # the network is back
+            return {"status": 1}
         class Signer:
             def __init__(self):
                 self.auth = SimpleNamespace(
                     adsid="b", idms_token="t", session_key=b"k", cookie=b"c",
-                    get_xcode_token=lambda: None, authenticate=lambda *_: {"status": 1},
+                    get_xcode_token=lambda: None, authenticate=authenticate,
                     needs_2fa=lambda _: True, get_2fa_type=lambda _: "trusted_device",
                     send_2fa_trusted_device=lambda: None, submit_2fa_code=lambda _: True)
         for target, name, value in ((apple_account, "AppleSigner", Signer),
@@ -370,6 +394,7 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(companion.SESSION.update, dict(companion.SESSION))
         companion.SESSION.update(signer=None, appleId=None)
         companion.auth_login("b@x", "pw")
+        self.assertEqual(restored, [False])
         self.assertFalse(companion._restore_session())
         self.assertIsNone(companion.SESSION["signer"])
         self.assertTrue(companion.auth_2fa("1").get("ok"))

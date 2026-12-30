@@ -88,6 +88,7 @@ SESSION = {
     "appleId": None,
     "team": None,
     "accountType": None,  # "free" | "paid" — drives the free-vs-paid guidance UI
+    "_signing_in_since": None,  # from the password until it worked or failed
     # transient, only during the 2FA window:
     "_pending_signer": None,
     "_pending_apple_id": None,
@@ -215,10 +216,14 @@ def _save_session(signer, apple_id, team, account_type):
         log(f"session save failed (non-fatal): {e}")
 
 
+# After this long, a code that was never entered no longer counts as signing in.
+_SIGN_IN_LASTS = 10 * 60
+
+
 def _keep_restoring_session():
     """Companion often starts before the network is up. Don't make the user sign
     in again over that."""
-    for _ in range(40):
+    for _ in range(80):  # 20 minutes, longer than a sign-in in progress counts
         if SESSION["signer"] is not None or _restore_session():
             return
         time.sleep(15)
@@ -245,7 +250,7 @@ def _restore_session():
         with _lock:
             if SESSION["signer"] is not None or not _SESSION_PATH.exists():
                 return True  # the user signed in, or out, meanwhile
-            if SESSION["_pending_signer"] is not None:
+            if time.time() - (SESSION["_signing_in_since"] or 0) < _SIGN_IN_LASTS:
                 return False  # signing in, perhaps to another account; look again later
             SESSION["signer"] = signer
             SESSION["appleId"] = d.get("appleId")
@@ -274,7 +279,7 @@ def _finalize_login(signer, apple_id):
         SESSION["team"] = team
         SESSION["accountType"] = account_type
         SESSION["certificateLimit"] = None
-        for k in ("_pending_signer", "_pending_apple_id", "_pending_password", "_pending_2fa_type"):
+        for k in ("_signing_in_since", "_pending_signer", "_pending_apple_id", "_pending_password", "_pending_2fa_type"):
             SESSION[k] = None
         _save_session(signer, apple_id, team, account_type)
     log(f"logged in as {apple_id} (team={team}, account={account_type})")
@@ -283,6 +288,17 @@ def _finalize_login(signer, apple_id):
 
 
 def auth_login(apple_id, password):
+    with _lock:
+        SESSION["_signing_in_since"] = time.time()
+    try:
+        return _auth_login(apple_id, password)
+    except BaseException:
+        with _lock:
+            SESSION["_signing_in_since"] = None
+        raise
+
+
+def _auth_login(apple_id, password):
     signer = apple_account.AppleSigner()
     result = signer.auth.authenticate(apple_id, password)
     status = result["status"]
@@ -435,11 +451,13 @@ class AccountChanged(Exception):
 
 
 def _still_signed_in(signer):
-    """An install belongs to the account it was asked for with."""
+    """An install belongs to the account it was asked for with. Returns the
+    signer to go on with: a newer one if the user signed in again."""
     now = SESSION["signer"]
     # Signing in again to the same account is no change.
     if now is not signer and (now is None or now.auth.adsid != signer.auth.adsid):
         raise AccountChanged()
+    return now
 
 
 def run_install(job_id, device_id, ipa_url, ipa_path, signer):
@@ -457,7 +475,7 @@ def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
             emit_event("error", "Not signed in", "Sign in to Apple in Botflow Companion first.", job_id)
             return
 
-        _still_signed_in(signer)
+        signer = _still_signed_in(signer)
         # Apple's token lasts for hours and Companion runs for weeks.
         signer.auth.get_xcode_token()
 
@@ -476,7 +494,7 @@ def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
         _job_log(job_id, "signing (provision + re-sign) with Apple ID")
         emit_event("progress", "Signing build", "Signing the app for your iPhone…", job_id)
         signed = str(work / "signed.ipa")
-        _still_signed_in(signer)
+        signer = _still_signed_in(signer)
         signer.sign_ipa(ipa_path, output_path=signed, udid=device_id)
         with _lock:
             if SESSION["signer"] is signer:
@@ -494,18 +512,18 @@ def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
         # (personal-team, 7-day, 3-app-limit) or paid account — more reliable
         # than listTeams. Correct the badge if it disagrees.
         detected = _account_type_from_ipa(signed)
-        if (detected and SESSION["signer"] is signer
-                and detected != SESSION.get("accountType")):
-            SESSION["accountType"] = detected
-            try:
-                _save_session(signer, SESSION.get("appleId"),
-                              SESSION.get("team"), detected)
-            except Exception:
-                pass
+        with _lock:
+            corrected = (detected and SESSION["signer"] is signer
+                         and detected != SESSION.get("accountType"))
+            if corrected:
+                SESSION["accountType"] = detected
+                _save_session(signer, SESSION.get("appleId"), SESSION.get("team"), detected)
+        if corrected:
             _job_log(job_id, f"account type detected from profile: {detected}")
 
         bundle_id = signer._get_bundle_id_from_ipa(signed)
 
+        _still_signed_in(signer)
         _set_job(job_id, state="running", message="Installing on device…")
         emit_event("progress", "Installing", "Installing on your iPhone…", job_id)
         r = dev.install(device_id, signed)

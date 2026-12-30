@@ -188,15 +188,20 @@ class SigningIdentityStore:
     def obtain(self, portal):
         """The (private_key, cert_der) to sign with; a new one only when needed."""
         with lock:
-            saved = self._read(portal)
-            if saved and self._lasts(saved[1]):
-                # Apple's list says whether it is still valid. If the list cannot
-                # be read this raises, rather than guess and use up a certificate.
-                serial = _serial(f"{_load(saved[1]).serial_number:X}")
-                if any(_entry_serial(e) == serial for e in portal.list_certificates()):
-                    print("[+] Using the saved development certificate")
-                    return saved
-            return self._create(portal)
+            # Apple's list says whether the saved one is still valid. If the list
+            # cannot be read this raises, rather than guess and use up another.
+            return self._saved_in(portal, portal.list_certificates()) or self._create(portal)
+
+    def _saved_in(self, portal, entries):
+        """The saved identity, if Apple still lists its certificate."""
+        saved = self._read(portal)
+        if not saved or not self._lasts(saved[1]):
+            return None
+        serial = _serial(f"{_load(saved[1]).serial_number:X}")
+        if not any(_entry_serial(e) == serial for e in entries):
+            return None
+        print("[+] Using the saved development certificate")
+        return saved
 
     def _create(self, portal):
         pending = self._read_pending(portal)
@@ -221,6 +226,10 @@ class SigningIdentityStore:
             if der and self._lasts(der):  # the earlier request, listed only now
                 self._save(portal, key, der)
                 return key, der
+            saved = self._saved_in(portal, entries)
+            if saved:  # missing from the list a moment ago
+                self._path(portal, "pending").unlink(missing_ok=True)
+                return saved
             ours = sorted((e for e in entries if self._ours(portal, e)),
                           key=lambda e: str(e.get("dateCreated", "")))
             if not ours:
