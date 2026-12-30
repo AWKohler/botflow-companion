@@ -267,7 +267,11 @@ def install(udid, ipa_path, timeout=300):
     raise ToolMissing("device-backend")
 
 
+_launched = None  # the Windows tool that keeps the last app open
+
+
 def launch(udid, bundle_id, timeout=60):
+    global _launched
     if IS_MAC:
         return _run(["xcrun", "devicectl", "device", "process", "launch",
                      "--device", udid, bundle_id], timeout=timeout)
@@ -278,9 +282,12 @@ def launch(udid, bundle_id, timeout=60):
         tool = _tool("idevicedebug")
         if not tool:
             raise ToolMissing("idevicedebug")
+        if _launched and _launched.poll() is None:
+            _launched.kill()
         proc = subprocess.Popen([tool, "-u", udid, "run", bundle_id], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=_NO_WINDOW)
+        _launched = proc
         try:
             code = proc.wait(timeout=8)
         except subprocess.TimeoutExpired:

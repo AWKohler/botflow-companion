@@ -871,7 +871,7 @@ class AppleAuth:
             # Only these are about the sign-in itself. Signing out costs the user
             # their password and a code, so don't do it over anything else.
             if ec not in (-20101, -22406, -20209):
-                raise Exception(f"Apple could not confirm your sign-in just now (ec={ec}). Try "
+                raise SignInUnconfirmed(f"Apple could not confirm your sign-in just now (ec={ec}). Try "
                                 "again in a minute. If it keeps happening, sign out and in "
                                 "again in Botflow Companion.")
             raise SessionExpired(f"App token request failed (ec={ec}): {em}")
@@ -909,6 +909,10 @@ class AppleAuth:
 
 
 # ─── Apple Developer Portal API ──────────────────────────────────────────────
+
+class SignInUnconfirmed(Exception):
+    """Apple would not renew the sign-in, for a reason we don't know."""
+
 
 class SessionExpired(Exception):
     """Apple no longer accepts the saved sign-in."""

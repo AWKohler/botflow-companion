@@ -90,6 +90,7 @@ SESSION = {
     "accountType": None,  # "free" | "paid" — drives the free-vs-paid guidance UI
     # transient, only during the 2FA window:
     "_pending_signer": None,
+    "_pending_apple_id": None,
     "_pending_password": None,
     "_pending_2fa_type": None,
     # Set when Apple has no room for our certificate: {teamId, certificates}.
@@ -244,17 +245,15 @@ def _restore_session():
         with _lock:
             if SESSION["signer"] is not None or not _SESSION_PATH.exists():
                 return True  # the user signed in, or out, meanwhile
+            if SESSION["_pending_signer"] is not None:
+                return False  # signing in, perhaps to another account; look again later
             SESSION["signer"] = signer
             SESSION["appleId"] = d.get("appleId")
             SESSION["team"] = team or d.get("team")
             SESSION["accountType"] = account_type or d.get("accountType")
-        # Heal a stale/incorrect accountType saved by an older build.
-        if account_type and account_type != d.get("accountType"):
-            try:
-                _save_session(signer, d.get("appleId"),
-                              SESSION["team"], account_type)
-            except Exception:
-                pass
+            # Heal a stale/incorrect accountType saved by an older build.
+            if account_type and account_type != d.get("accountType"):
+                _save_session(signer, d.get("appleId"), SESSION["team"], account_type)
         log(f"restored Apple session (account={SESSION['accountType']})")
         return True
     except (apple_account.SessionExpired, ValueError) as e:
@@ -275,10 +274,9 @@ def _finalize_login(signer, apple_id):
         SESSION["team"] = team
         SESSION["accountType"] = account_type
         SESSION["certificateLimit"] = None
-        SESSION["_pending_signer"] = None
-        SESSION["_pending_password"] = None
-        SESSION["_pending_2fa_type"] = None
-    _save_session(signer, apple_id, team, account_type)
+        for k in ("_pending_signer", "_pending_apple_id", "_pending_password", "_pending_2fa_type"):
+            SESSION[k] = None
+        _save_session(signer, apple_id, team, account_type)
     log(f"logged in as {apple_id} (team={team}, account={account_type})")
     emit_event("success", "Signed in to Apple", f"{apple_id}" + (f" · team {team}" if team else ""))
     return team
@@ -298,7 +296,7 @@ def auth_login(apple_id, password):
             SESSION["_pending_signer"] = signer
             SESSION["_pending_password"] = password
             SESSION["_pending_2fa_type"] = fa_type
-            SESSION["appleId"] = apple_id
+            SESSION["_pending_apple_id"] = apple_id
         return {"needs2fa": True, "type": fa_type}
     team = _finalize_login(signer, apple_id)
     return {"ok": True, "team": team}
@@ -308,7 +306,7 @@ def auth_2fa(code):
     with _lock:
         signer = SESSION["_pending_signer"]
         password = SESSION["_pending_password"]
-        apple_id = SESSION["appleId"]
+        apple_id = SESSION["_pending_apple_id"]
         fa_type = SESSION["_pending_2fa_type"]
     if not signer:
         return {"error": "no pending login"}
@@ -432,13 +430,15 @@ def _account_type_from_ipa(signed_ipa):
 
 class AccountChanged(Exception):
     def __init__(self):
-        super().__init__("You switched Apple accounts in Botflow Companion. Install again to "
-                         "use the new one.")
+        super().__init__("You signed out or switched Apple accounts in Botflow Companion. "
+                         "Install again to use the account it has now.")
 
 
 def _still_signed_in(signer):
     """An install belongs to the account it was asked for with."""
-    if SESSION["signer"] is not signer:
+    now = SESSION["signer"]
+    # Signing in again to the same account is no change.
+    if now is not signer and (now is None or now.auth.adsid != signer.auth.adsid):
         raise AccountChanged()
 
 
@@ -531,8 +531,9 @@ def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
         if bundle_id:
             try:
                 lr = dev.launch(device_id, bundle_id)
-            except dev.ToolMissing as e:  # it is installed all the same
-                lr = subprocess.CompletedProcess([], 1, "", f"{e} is missing")
+            except Exception as e:  # it is installed all the same
+                log(f"could not open the app: {e}")
+                lr = subprocess.CompletedProcess([], 1, "", "")
             launched = lr.returncode == 0 and "RequestDenied" not in (lr.stderr or "")
             # The Windows tools don't say why; with a free account it is nearly always this.
             if not launched and ("not been explicitly trusted" in (lr.stderr or "")
@@ -540,12 +541,12 @@ def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
                                  or (dev.IS_WIN and SESSION.get("accountType") == "free")):
                 _set_job(
                     job_id, state="succeeded",
-                    message="Installed. Trust the developer on your iPhone to launch: "
-                            "Settings → General → VPN & Device Management.",
+                    message="Installed. Open it on your iPhone. If iOS says the developer isn't "
+                            "trusted: Settings → General → VPN & Device Management → Trust.",
                     needsTrust=True,
                 )
-                emit_event("warning", "Installed — trust needed",
-                           "On your iPhone: Settings → General → VPN & Device Management → Trust, then open the app.",
+                emit_event("warning", "Installed. Open it on your iPhone",
+                           "If iOS says the developer isn't trusted: Settings → General → VPN & Device Management → Trust.",
                            job_id)
                 return
         _set_job(job_id, state="succeeded",
@@ -557,6 +558,9 @@ def _run_install(job_id, device_id, ipa_url, ipa_path, signer):
         msg = "Your Apple sign-in has expired. Sign in again in Botflow Companion, then install again."
         _set_job(job_id, state="failed", error=msg, code="signInRequired")
         emit_event("error", "Sign in to Apple again", msg, job_id)
+    except apple_account.SignInUnconfirmed as e:
+        _set_job(job_id, state="failed", error=str(e), code="signInRequired")
+        emit_event("error", "Install failed", str(e), job_id)
     except signing_identity.CertificateLimitError as e:
         with _lock:
             if SESSION["signer"] is signer:
@@ -754,9 +758,13 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/botflow/v1/install":
                 if not body.get("deviceId"):
                     return self._json(400, {"error": "deviceId required"})
-                signer = SESSION["signer"]
+                with _lock:
+                    signer, apple_id = SESSION["signer"], SESSION["appleId"]
                 if signer is None:
                     return self._json(401, {"error": "Sign in to your Apple ID in Botflow Companion first."})
+                # The account the user saw when they started the build.
+                if body.get("appleId") not in (None, apple_id):
+                    return self._json(409, {"error": str(AccountChanged())})
                 job_id = start_install(body["deviceId"], body.get("ipaUrl"), body.get("ipaPath"), signer)
                 return self._json(200, {"jobId": job_id, "state": "queued"})
             return self._json(404, {"error": "not found"})

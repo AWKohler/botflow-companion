@@ -171,6 +171,21 @@ class IdentityTests(unittest.TestCase):
         portal.submit_csr = submit
         self.assertEqual(self.store.obtain(portal)[0].public_key(), asked[0])
 
+    def test_a_certificate_listed_late_is_not_revoked(self):
+        portal = Portal()
+        submit, listed = portal.submit_csr, portal.list_certificates
+        def lost(*a):
+            submit(*a)
+            raise OSError("connection reset")
+        portal.submit_csr = lost
+        with self.assertRaises(OSError):
+            self.store.obtain(portal)
+        answers = [[]]  # Apple's list lags behind once
+        portal.submit_csr = submit
+        portal.list_certificates = lambda: answers.pop() if answers else listed()
+        self.assertEqual(self.store.obtain(portal)[1], portal.certs[0]["certContent"])
+        self.assertEqual(portal.revoked, [])
+
     def test_other_errors_revoke_nothing(self):
         portal = Portal()
         portal.foreign(si.LEGACY_MACHINE_NAME)
@@ -284,7 +299,7 @@ class InstallTests(unittest.TestCase):
     def install(self, token=lambda: None, sign=None, signer=None):
         def write(ipa, output_path, udid):
             Path(output_path).write_bytes(b"PK")
-        fake = SimpleNamespace(auth=SimpleNamespace(get_xcode_token=token),
+        fake = SimpleNamespace(auth=SimpleNamespace(get_xcode_token=token, adsid="me"),
                                  sign_ipa=sign or write, _get_bundle_id_from_ipa=lambda _: "com.x")
         companion.SESSION["signer"] = fake
         companion.JOBS.pop("job", None)
@@ -327,15 +342,41 @@ class InstallTests(unittest.TestCase):
 
     def test_a_queued_install_does_not_move_to_another_account(self):
         def sign(*_, **__): self.fail("signed")
-        job = self.install(sign=sign, signer=object())
+        job = self.install(sign=sign, signer=SimpleNamespace(auth=SimpleNamespace(adsid="other")))
         self.assertEqual(job["state"], "failed")
         self.assertIn("switched Apple accounts", job["error"])
         self.assertIsNotNone(companion.SESSION["signer"])
 
     def test_installed_counts_even_if_it_cannot_be_opened(self):
-        def launch(*_): raise companion.dev.ToolMissing("idevicedebug")
-        companion.dev.launch = launch
-        self.assertEqual(self.install()["state"], "succeeded")
+        for problem in (companion.dev.ToolMissing("idevicedebug"), OSError("a DLL is missing")):
+            def launch(*_): raise problem
+            companion.dev.launch = launch
+            self.assertEqual(self.install()["state"], "succeeded")
+
+    def test_the_saved_account_does_not_come_back_during_another_sign_in(self):
+        self.saved.write_text(json.dumps({"appleId": "a@x", "adsid": "a", "idms_token": "t",
+                                          "session_key": "aa==", "cookie": "aa=="}))
+        class Signer:
+            def __init__(self):
+                self.auth = SimpleNamespace(
+                    adsid="b", idms_token="t", session_key=b"k", cookie=b"c",
+                    get_xcode_token=lambda: None, authenticate=lambda *_: {"status": 1},
+                    needs_2fa=lambda _: True, get_2fa_type=lambda _: "trusted_device",
+                    send_2fa_trusted_device=lambda: None, submit_2fa_code=lambda _: True)
+        for target, name, value in ((apple_account, "AppleSigner", Signer),
+                                    (companion, "_extract_team", lambda _: ("T", "free"))):
+            self.addCleanup(setattr, target, name, getattr(target, name))
+            setattr(target, name, value)
+        self.addCleanup(companion.SESSION.update, dict(companion.SESSION))
+        companion.SESSION.update(signer=None, appleId=None)
+        companion.auth_login("b@x", "pw")
+        self.assertFalse(companion._restore_session())
+        self.assertIsNone(companion.SESSION["signer"])
+        self.assertTrue(companion.auth_2fa("1").get("ok"))
+        self.assertEqual(companion.SESSION["appleId"], "b@x")
+        self.assertTrue(companion._restore_session())
+        self.assertEqual(companion.SESSION["appleId"], "b@x")
+        self.assertEqual(json.loads(self.saved.read_text())["appleId"], "b@x")
 
     def test_download_errors_do_not_carry_the_token(self):
         class Refuse(BaseHTTPRequestHandler):

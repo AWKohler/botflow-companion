@@ -217,6 +217,10 @@ class SigningIdentityStore:
             if not is_certificate_limit(error):
                 raise
             entries = portal.list_certificates()
+            der = certificate_der_for_key(key, entries)
+            if der and self._lasts(der):  # the earlier request, listed only now
+                self._save(portal, key, der)
+                return key, der
             ours = sorted((e for e in entries if self._ours(portal, e)),
                           key=lambda e: str(e.get("dateCreated", "")))
             if not ours:
