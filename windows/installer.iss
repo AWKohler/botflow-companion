@@ -5,7 +5,7 @@
 ; redistribution of Apple binaries).
 
 #define MyAppName "Botflow Companion"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Botflow"
 #define MyAppExeName "BotflowCompanion.exe"
 #define ITunesUrl "https://www.apple.com/itunes/download/win64"
@@ -32,6 +32,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; Portable Python runtime + app source + bundled tools (no PyInstaller freeze).
 Source: "..\portable\runtime\*"; DestDir: "{app}\runtime"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "..\portable\app\*"; DestDir: "{app}\app"; Flags: recursesubdirs createallsubdirs ignoreversion
+; The app's own code always comes from this checkout, over whatever copy the
+; portable folder was prepared with.
+Source: "..\engine\*.py"; DestDir: "{app}\app"; Flags: ignoreversion
+Source: "..\engine\signer\*.py"; DestDir: "{app}\app\signer"; Flags: ignoreversion
 Source: "BotflowCompanion.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; Bundled 7-Zip (extract the AMDS MSI out of Apple's installer). dontcopy = staged to {tmp} on demand.
 Source: "7z.exe"; Flags: dontcopy

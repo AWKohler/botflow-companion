@@ -73,6 +73,9 @@ def _tool(name):
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+TIMED_OUT = 124
+
+
 def _run(cmd, timeout=120):
     # Force UTF-8 decoding: libimobiledevice emits UTF-8, but Windows' default
     # locale (cp1252) would mangle non-ASCII device names (e.g. the ’ in a name).
@@ -82,6 +85,8 @@ def _run(cmd, timeout=120):
                               creationflags=_NO_WINDOW)
     except FileNotFoundError as e:
         raise ToolMissing(cmd[0]) from e
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, TIMED_OUT, "", f"timed out after {timeout}s")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -90,17 +95,24 @@ def _run(cmd, timeout=120):
 def readiness():
     """Return {ok, backend, missing:[...], hint}. Never raises."""
     if IS_MAC:
-        ok = subprocess.run(["xcode-select", "-p"],
-                            capture_output=True, text=True).returncode == 0 \
-            if shutil.which("xcode-select") else False
+        # The command-line tools alone do not include devicectl.
+        # Look for the file: on a Mac without any developer tools, xcrun puts up
+        # a system dialog, and this is asked every few seconds.
+        ok = _mac_ready()
         return {
             "ok": ok,
             "backend": "devicectl",
-            "missing": [] if ok else ["xcode-clt"],
-            "hint": "" if ok else "Install Xcode command-line tools: xcode-select --install",
+            "missing": [] if ok else ["xcode"],
+            "hint": "" if ok else (
+                "Installing on an iPhone needs Xcode. Get it from the Mac App Store and open "
+                "it once. If you have it already, choose it in Xcode, Settings, Locations."),
         }
     if IS_WIN:
-        missing = [t for t in ("idevice_id", "ideviceinstaller") if not _tool(t)]
+        missing = [t for t in ("idevice_id", "ideviceinfo", "ideviceinstaller")
+                   if not _tool(t)]
+        from apple_account import _find_zsign
+        if not _find_zsign():
+            missing.append("zsign")
         # Apple Mobile Device Support driver presence (best-effort).
         amds = Path(r"C:\Program Files\Common Files\Apple\Mobile Device Support").exists()
         if not amds:
@@ -109,11 +121,20 @@ def readiness():
         if "apple-mobile-device-support" in missing:
             hint = "Install Apple Mobile Device Support (comes with iTunes) so Windows can see your iPhone over USB."
         elif missing:
-            hint = "libimobiledevice tools are missing from this build."
+            hint = ("Parts of Botflow Companion are missing. Download it again from "
+                    "Botflow and reinstall it.")
         return {"ok": not missing, "backend": "libimobiledevice",
                 "missing": missing, "hint": hint}
     return {"ok": False, "backend": "none", "missing": ["unsupported-os"],
             "hint": "This OS isn't supported yet."}
+
+
+def _mac_ready():
+    try:
+        r = _run(["xcode-select", "-p"], timeout=15)
+    except ToolMissing:
+        return False
+    return r.returncode == 0 and (Path(r.stdout.strip()) / "usr/bin/devicectl").exists()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -132,6 +153,8 @@ def _device_type(platform_, dev_type):
 
 
 def _list_devices_mac():
+    if not _mac_ready():
+        return []
     out = Path(tempfile.mkdtemp(prefix="botflow-companion-")) / "devs.json"
     subprocess.run(
         ["xcrun", "devicectl", "list", "devices", "--json-output", str(out)],
@@ -244,24 +267,32 @@ def install(udid, ipa_path, timeout=300):
     raise ToolMissing("device-backend")
 
 
-def uninstall(udid, bundle_id, timeout=60):
-    if IS_MAC:
-        return _run(["xcrun", "devicectl", "device", "uninstall", "app",
-                     "--device", udid, bundle_id], timeout=timeout)
-    if IS_WIN:
-        return _run([_tool("ideviceinstaller"), "-u", udid, "-U", bundle_id],
-                    timeout=timeout)
-    raise ToolMissing("device-backend")
+_launched = None  # the Windows tool that keeps the last app open
 
 
 def launch(udid, bundle_id, timeout=60):
+    global _launched
     if IS_MAC:
         return _run(["xcrun", "devicectl", "device", "process", "launch",
                      "--device", udid, bundle_id], timeout=timeout)
     if IS_WIN:
         # idevicedebug needs the DDI mounted + Developer Mode on.
-        return _run([_tool("idevicedebug"), "-u", udid, "run", bundle_id],
-                    timeout=timeout)
+        # It stays attached while the app runs, and the iPhone closes the app when
+        # it goes away. So leave it, and see whether it is still there shortly.
+        tool = _tool("idevicedebug")
+        if not tool:
+            raise ToolMissing("idevicedebug")
+        if _launched and _launched.poll() is None:
+            _launched.kill()
+        proc = subprocess.Popen([tool, "-u", udid, "run", bundle_id], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=_NO_WINDOW)
+        _launched = proc
+        try:
+            code = proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            code = 0
+        return subprocess.CompletedProcess(proc.args, code, "", "")
     raise ToolMissing("device-backend")
 
 
@@ -304,34 +335,3 @@ def enable_devmode(udid):
         if "passcode" in msg.lower() or "locked" in msg.lower():
             return (False, "Unlock your device, then click Enable Developer Mode again.")
         return (False, msg or "Could not reveal Developer Mode. Make sure the device is unlocked.")
-
-
-def installed_apps(udid):
-    """Return [{bundleIdentifier, name}] for user apps. [] if unavailable."""
-    try:
-        if IS_MAC:
-            out = Path(tempfile.mkdtemp(prefix="botflow-apps-")) / "apps.json"
-            _run(["xcrun", "devicectl", "device", "info", "apps",
-                  "--device", udid, "--json-output", str(out)], timeout=60)
-            if not out.exists():
-                return []
-            data = json.loads(out.read_text())
-            return [{"bundleIdentifier": a.get("bundleIdentifier", ""),
-                     "name": a.get("name") or a.get("bundleName") or ""}
-                    for a in data.get("result", {}).get("apps", [])]
-        if IS_WIN:
-            r = _run([_tool("ideviceinstaller"), "-u", udid, "list",
-                      "-o", "list_user", "-o", "json"], timeout=60)
-            try:
-                data = json.loads(r.stdout or "[]")
-                return [{"bundleIdentifier": a.get("CFBundleIdentifier", ""),
-                         "name": a.get("CFBundleDisplayName")
-                                 or a.get("CFBundleName") or ""}
-                        for a in data]
-            except Exception:
-                return []
-    except ToolMissing:
-        return []
-    except Exception:
-        return []
-    return []

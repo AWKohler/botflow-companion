@@ -10,6 +10,8 @@ final class AppModel: ObservableObject {
     @Published var appleId: String = ""
     @Published var team: String?
     @Published var accountType: String?   // "free" | "paid"
+    @Published var setupHint = ""
+    @Published var needsCertificateChoice = false
     @Published var devices: [EngineClient.Device] = []
 
     // Login form
@@ -45,6 +47,8 @@ final class AppModel: ObservableObject {
             loggedIn = h.loggedIn
             team = h.team
             accountType = h.accountType
+            setupHint = h.setupHint ?? ""
+            needsCertificateChoice = h.certificateLimit != nil
             if let a = h.appleId { appleId = a }
             devices = (try? await EngineClient.devices()) ?? devices
             await pollEvents()
@@ -100,6 +104,10 @@ final class AppModel: ObservableObject {
         passwordField = ""; codeField = ""
         self.team = team
         await refresh()
+    }
+
+    func restartSignIn() {
+        needs2fa = false; codeField = ""; error = nil
     }
 
     func signOut() async {

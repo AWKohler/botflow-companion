@@ -111,6 +111,7 @@ _HTML = r"""<!DOCTYPE html>
       <label>Two-factor code</label>
       <input id="code" inputmode="numeric" placeholder="123456" autocomplete="one-time-code" />
       <button class="primary" id="codeBtn">Verify</button>
+      <button class="ghost" id="restartBtn" style="margin-top:8px">No code? Start over</button>
     </div>
     <div class="err" id="authErr"></div>
   </div>
@@ -128,6 +129,17 @@ _HTML = r"""<!DOCTYPE html>
     <div class="hint" id="acctNote"></div>
   </div>
 
+  <!-- Apple has no room for our certificate: the user picks one to replace -->
+  <div class="card hidden" id="certCard">
+    <h2>Choose a certificate to replace</h2>
+    <div class="hint" style="margin-top:0">Your Apple account has reached its limit of development
+      certificates. Replacing one can stop apps that were installed with it from opening until
+      they are installed again. Apps on the App Store or TestFlight are not affected.</div>
+    <div id="certList"></div>
+    <div class="err" id="certErr"></div>
+  </div>
+  <div class="card hidden" id="certDone">Certificate removed. Go back to Botflow and install again.</div>
+
   <!-- Devices -->
   <div class="card" id="devCard">
     <h2>iPhone</h2>
@@ -136,7 +148,7 @@ _HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const API = "http://127.0.0.1:17321/botflow/v1";
+const API = "/botflow/v1";
 const $ = s => document.querySelector(s);
 async function api(path, opts){ const r = await fetch(API+path, opts); return r.json().catch(()=>({})); }
 async function post(path, body){ return api(path, {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})}); }
@@ -166,10 +178,41 @@ async function refresh(){
     $("#acctEmail").textContent = h.appleId||"";
     $("#acctTeam").textContent = h.team ? ("Team · "+h.team) : "";
     $("#acctNote").textContent = h.accountType==="free"
-      ? "Free account: apps are signed for 7 days and you can keep up to 3 installed at once."
+      ? "Free account: apps open for 7 days, then you install them again from Botflow. You can keep up to 3 installed at once."
       : "";
   }
+  renderCertificates(h.certificateLimit);
   refreshDevices();
+}
+
+let certKey = null;
+function renderCertificates(limit){
+  show($("#certCard"), !!limit);
+  if(limit) show($("#certDone"), false);
+  // Redraw only when the list changes, so a button is not replaced mid-click.
+  const key = limit ? JSON.stringify(limit) : null;
+  if(key===certKey) return;
+  certKey = key;
+  $("#certErr").textContent = "";
+  const list = $("#certList"); list.textContent = "";
+  for(const c of (limit ? limit.certificates : [])){
+    const row = document.createElement("div"); row.className = "dev";
+    const text = document.createElement("div");
+    const name = document.createElement("div"); name.className = "nm"; name.textContent = c.name;
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = [c.machineName && "Made on: "+c.machineName, c.expires && "Expires "+c.expires, "Serial …"+c.serialNumber.slice(-6)].filter(Boolean).join(" · ");
+    text.append(name, meta);
+    const btn = document.createElement("button"); btn.className = "ghost"; btn.style.marginLeft = "auto";
+    btn.textContent = "Replace";
+    btn.onclick = async ()=>{
+      if(btn.dataset.sure!=="1"){ btn.dataset.sure="1"; btn.textContent="Confirm replace"; return; }
+      btn.disabled = true; btn.textContent = "Replacing…";
+      let r; try { r = await post("/certificates/replace", {serialNumber:c.serialNumber}); } catch(e){ r = {}; }
+      if(r.ok){ await refresh(); show($("#certDone"), true); }
+      else { $("#certErr").textContent = r.error||"Could not replace it. Try again."; btn.disabled=false; btn.dataset.sure=""; btn.textContent="Replace"; }
+    };
+    row.append(text, btn); list.append(row);
+  }
 }
 
 async function refreshDevices(){
@@ -177,32 +220,45 @@ async function refreshDevices(){
   const list = $("#devList");
   const devs = (d&&d.devices)||[];
   if(!devs.length){ list.innerHTML = '<div class="muted">Plug in your iPhone with a cable, unlock it, and tap “Trust”.</div>'; return; }
-  list.innerHTML = devs.map(dev=>{
-    const dm = dev.developerMode;
-    let pill, extra="";
-    if(dm==="enabled"){ pill='<span class="pill ok">Developer Mode on</span>'; }
-    else if(dm==="disabled"){ pill='<span class="pill warn">Developer Mode off</span>';
-      extra = `<ol class="steps">
-        <li>Click <b>Enable Developer Mode</b> below.</li>
-        <li>On your iPhone: Settings → Privacy &amp; Security → Developer Mode → turn on.</li>
-        <li>Restart iPhone, then confirm.</li></ol>
-        <button class="ghost" style="margin-top:8px" onclick="enableDevMode('${dev.id}',this)">Enable Developer Mode</button>`; }
-    else { pill='<span class="pill off">'+(dm||"checking")+'</span>'; }
+  // Names come from the device, so they are only ever set as text.
+  list.textContent = "";
+  for(const dev of devs){
+    const row = el("div", "dev"), text = el("div");
     const transport = dev.transport==="localNetwork"?"Wi-Fi":dev.transport==="wired"?"USB":"";
-    return `<div class="dev"><div class="ic">📱</div>
-      <div><div class="nm">${dev.name||"iPhone"}</div>
-      <div class="meta">iOS ${dev.osVersion||"?"}${transport?" · "+transport:""}</div></div>
-      ${pill}</div>${extra}`;
-  }).join("");
+    text.append(el("div", "nm", dev.name||"iPhone"),
+      el("div", "meta", "iOS "+(dev.osVersion||"?")+(transport?" · "+transport:"")));
+    const dm = dev.developerMode;
+    row.append(el("div", "ic", "📱"), text,
+      dm==="enabled" ? el("span", "pill ok", "Developer Mode on")
+      : dm==="disabled" ? el("span", "pill warn", "Developer Mode off")
+      : el("span", "pill off", dm||"checking"));
+    list.append(row);
+    if(dm==="disabled"){
+      const steps = el("ol", "steps");
+      steps.append(el("li", "", "Click Enable Developer Mode below."),
+        el("li", "", "On your iPhone: Settings → Privacy & Security → Developer Mode → turn on."),
+        el("li", "", "Restart iPhone, then confirm."));
+      const btn = el("button", "ghost", "Enable Developer Mode");
+      btn.style.marginTop = "8px"; btn.onclick = ()=>enableDevMode(dev.id, btn);
+      list.append(steps, btn);
+    }
+  }
 }
 
-window.enableDevMode = async (id, btn)=>{
+function el(tag, cls, text){
+  const e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text!==undefined) e.textContent = text;
+  return e;
+}
+
+async function enableDevMode(id, btn){
   btn.disabled=true; btn.innerHTML='<span class="spin"></span> Enabling…';
   const r = await post("/devmode/enable", {deviceId:id});
   btn.disabled=false;
   btn.textContent = r.ok ? "Requested — confirm on iPhone & reboot" : ("Failed: "+(r.error||"unknown"));
   setTimeout(refreshDevices, 1500);
-};
+}
 
 $("#loginBtn").onclick = async ()=>{
   const btn=$("#loginBtn"); $("#authErr").textContent="";
@@ -226,6 +282,11 @@ $("#codeBtn").onclick = async ()=>{
   btn.disabled=false; btn.textContent="Verify";
   if(r.ok){ show($("#twofaStep"),false); show($("#loginStep"),true); refresh(); }
   else { $("#authErr").textContent = r.error || "Invalid code."; }
+};
+
+$("#restartBtn").onclick = ()=>{
+  show($("#twofaStep"),false); show($("#loginStep"),true);
+  $("#code").value=""; $("#authErr").textContent="Sign in again to get a new code.";
 };
 
 $("#logoutBtn").onclick = async ()=>{ await post("/auth/logout",{}); refresh(); };

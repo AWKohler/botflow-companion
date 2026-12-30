@@ -24,6 +24,7 @@ import os
 import platform
 import plistlib
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -33,17 +34,76 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from signing_identity import SigningIdentityStore, profile_problem
+
 try:
     import requests
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    from requests.adapters import HTTPAdapter
 except ImportError:
     print("[!] 'requests' not installed. Run: pip install requests")
     sys.exit(1)
 
-# Module-level session with SSL verification disabled (handles self-signed certs)
+# Apple's sign-in server presents a certificate from Apple's own root, which is
+# not in the public bundle requests uses. Trust exactly that root for it. Every
+# other host is checked the usual way.
+# https://www.apple.com/appleca/AppleIncRootCertificate.cer, SHA-256
+# B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024
+APPLE_ROOT_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIEuzCCA6OgAwIBAgIBAjANBgkqhkiG9w0BAQUFADBiMQswCQYDVQQGEwJVUzET
+MBEGA1UEChMKQXBwbGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlv
+biBBdXRob3JpdHkxFjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwHhcNMDYwNDI1MjE0
+MDM2WhcNMzUwMjA5MjE0MDM2WjBiMQswCQYDVQQGEwJVUzETMBEGA1UEChMKQXBw
+bGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkx
+FjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQDkkakJH5HbHkdQ6wXtXnmELes2oldMVeyLGYne+Uts9QerIjAC6Bg+
++FAJ039BqJj50cpmnCRrEdCju+QbKsMflZ56DKRHi1vUFjczy8QPTc4UadHJGXL1
+XQ7Vf1+b8iUDulWPTV0N8WQ1IxVLFVkds5T39pyez1C6wVhQZ48ItCD3y6wsIG9w
+tj8BMIy3Q88PnT3zK0koGsj+zrW5DtleHNbLPbU6rfQPDgCSC7EhFi501TwN22IW
+q6NxkkdTVcGvL0Gz+PvjcM3mo0xFfh9Ma1CWQYnEdGILEINBhzOKgbEwWOxaBDKM
+aLOPHd5lc/9nXmW8Sdh2nzMUZaF3lMktAgMBAAGjggF6MIIBdjAOBgNVHQ8BAf8E
+BAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUK9BpR5R2Cf70a40uQKb3
+R01/CF4wHwYDVR0jBBgwFoAUK9BpR5R2Cf70a40uQKb3R01/CF4wggERBgNVHSAE
+ggEIMIIBBDCCAQAGCSqGSIb3Y2QFATCB8jAqBggrBgEFBQcCARYeaHR0cHM6Ly93
+d3cuYXBwbGUuY29tL2FwcGxlY2EvMIHDBggrBgEFBQcCAjCBthqBs1JlbGlhbmNl
+IG9uIHRoaXMgY2VydGlmaWNhdGUgYnkgYW55IHBhcnR5IGFzc3VtZXMgYWNjZXB0
+YW5jZSBvZiB0aGUgdGhlbiBhcHBsaWNhYmxlIHN0YW5kYXJkIHRlcm1zIGFuZCBj
+b25kaXRpb25zIG9mIHVzZSwgY2VydGlmaWNhdGUgcG9saWN5IGFuZCBjZXJ0aWZp
+Y2F0aW9uIHByYWN0aWNlIHN0YXRlbWVudHMuMA0GCSqGSIb3DQEBBQUAA4IBAQBc
+NplMLXi37Yyb3PN3m/J20ncwT8EfhYOFG5k9RzfyqZtAjizUsZAS2L70c5vu0mQP
+y3lPNNiiPvl4/2vIB+x9OYOLUyDTOMSxv5pPCmv/K/xZpwUJfBdAVhEedNO3iyM7
+R6PVbyTi69G3cN8PReEnyvFteO3ntRcXqNx+IjXKJdXZD9Zr1KIkIxH3oayPc4Fg
+xhtbCS+SsvhESPBgOJ4V9T0mZyCKM2r3DYLP3uujL/lTaltkwGMzd/c6ByxW69oP
+IQ7aunMZT7XZNn/Bh1XZp5m5MkL72NVxnn6hUrcbvZNCJBIqxw8dtk2cXmPIS4AX
+UKqK1drk/NAJBzewdXUh
+-----END CERTIFICATE-----
+"""
+
+
+class _AppleRootAdapter(HTTPAdapter):
+    @staticmethod
+    def _context():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # checks name and chain
+        context.load_verify_locations(cadata=APPLE_ROOT_CA)
+        return context
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=self._context(), **kwargs)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        return super().proxy_manager_for(proxy, ssl_context=self._context(), **kwargs)
+
+    def send(self, request, **kwargs):
+        # REQUESTS_CA_BUNDLE would otherwise add its certificates to the one here.
+        return super().send(request, **{**kwargs, "verify": True})
+
+    def cert_verify(self, conn, url, verify, cert):
+        """Leave the context alone: requests would add its public bundle to it."""
+        conn.cert_reqs = "CERT_REQUIRED"
+
+
 _session = requests.Session()
-_session.verify = False
+_session.mount("https://gsa.apple.com/", _AppleRootAdapter())
 
 
 # ─── Constants ────────────────────────────────────────────────────────────────
@@ -801,13 +861,20 @@ class AppleAuth:
                 if attempt < 2:
                     time.sleep(3)
         else:
-            raise Exception(f"Xcode token request failed after 3 attempts: {last_err}")
+            raise Exception("Couldn't reach Apple. Check your internet connection, then try "
+                            f"again. ({type(last_err).__name__})") from last_err
 
         status = r.get("Status", {})
         ec = status.get("ec", -1)
         if ec != 0:
             em = status.get("em", "Unknown")
-            raise Exception(f"App token request failed (ec={ec}): {em}")
+            # Only these are about the sign-in itself. Signing out costs the user
+            # their password and a code, so don't do it over anything else.
+            if ec not in (-20101, -22406, -20209):
+                raise SignInUnconfirmed(f"Apple could not confirm your sign-in just now (ec={ec}). Try "
+                                "again in a minute. If it keeps happening, sign out and in "
+                                "again in Botflow Companion.")
+            raise SessionExpired(f"App token request failed (ec={ec}): {em}")
 
         # Decrypt the encrypted token
         et = r.get("et", b"")
@@ -842,6 +909,22 @@ class AppleAuth:
 
 
 # ─── Apple Developer Portal API ──────────────────────────────────────────────
+
+class SignInUnconfirmed(Exception):
+    """Apple would not renew the sign-in, for a reason we don't know."""
+
+
+class SessionExpired(Exception):
+    """Apple no longer accepts the saved sign-in."""
+
+
+class PortalError(Exception):
+    """An error Apple's developer portal answered with, and its result code."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(f"Developer Portal error ({code}): {message}")
+
 
 class DeveloperPortal:
     """
@@ -909,7 +992,7 @@ class DeveloperPortal:
             rm = result.get("resultString", "")
             ue = result.get("userString", rm)
             print(f"[!] Dev Portal raw response: {dict(list(result.items())[:10])}")
-            raise Exception(f"Developer Portal error ({rc}): {ue}")
+            raise PortalError(rc, ue)
 
         return result
 
@@ -987,7 +1070,7 @@ class DeveloperPortal:
         r = self._request("listDevices.action", {"teamId": self.team_id})
         return r.get("devices", [])
 
-    def generate_csr(self) -> tuple:
+    def generate_csr(self, private_key=None) -> tuple:
         """
         Generate RSA-2048 key pair and PKCS#10 CSR.
         Returns (private_key, csr_pem_string).
@@ -996,7 +1079,7 @@ class DeveloperPortal:
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography import x509
 
-        private_key = _rsa.generate_private_key(
+        private_key = private_key or _rsa.generate_private_key(
             public_exponent=65537,
             key_size=2048,
         )
@@ -1010,15 +1093,14 @@ class DeveloperPortal:
         csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode()
         return private_key, csr_pem
 
-    def submit_csr(self, csr_pem: str) -> dict:
+    def submit_csr(self, csr_pem: str, machine_id: str, machine_name: str) -> dict:
         """Submit CSR and get development certificate."""
-        machine_id = str(uuid.uuid4()).upper()
         print("[*] Submitting CSR for development certificate...")
 
         r = self._request("submitDevelopmentCSR.action", {
             "teamId": self.team_id,
             "machineId": machine_id,
-            "machineName": "IOSSandboxExplorer",
+            "machineName": machine_name,
             "csrContent": csr_pem,
         })
 
@@ -1086,6 +1168,11 @@ class DeveloperPortal:
                     if found.get("appIdId"):
                         print(f"[*] App ID already exists, reusing: {ident}")
                         return found, ident
+                if "maximum" in msg and "app id" in msg:
+                    raise RuntimeError(
+                        "Your Apple account has registered as many new apps as Apple "
+                        "allows for now. A free account can register 10 every 7 days. "
+                        "Apps you already installed can still be updated.") from e
                 # "is not available" (9401, taken by another team) → next candidate.
                 print(f"[!] App ID '{ident}' unavailable — trying next option")
 
@@ -1107,8 +1194,8 @@ class DeveloperPortal:
                 return app_id
         return {}
 
-    def download_provisioning_profile(self, app_id_id: str) -> bytes:
-        """Download provisioning profile. Returns raw .mobileprovision data."""
+    def download_provisioning_profile(self, app_id_id: str) -> tuple:
+        """Returns (raw .mobileprovision data, Apple's id for the profile)."""
         print("[*] Downloading provisioning profile...")
         r = self._request("downloadTeamProvisioningProfile.action", {
             "teamId": self.team_id,
@@ -1122,8 +1209,13 @@ class DeveloperPortal:
 
         # encodedProfile is raw bytes (already decoded from plist data)
         if isinstance(encoded, bytes):
-            return encoded
-        return base64.b64decode(encoded)
+            return encoded, profile_data.get("provisioningProfileId")
+        return base64.b64decode(encoded), profile_data.get("provisioningProfileId")
+
+    def delete_provisioning_profile(self, profile_id: str):
+        self._request("deleteProvisioningProfile.action", {
+            "teamId": self.team_id, "provisioningProfileId": profile_id,
+        })
 
 
 # ─── Full Apple Signing Pipeline ─────────────────────────────────────────────
@@ -1140,7 +1232,8 @@ class AppleSigner:
       7. Download provisioning profile
       8. Sign IPA (via zsign)
     
-    Credentials are NEVER stored to disk.
+    The Apple ID password is NEVER stored to disk. The signing certificate and
+    its private key are (signing_identity.py), so installs can share them.
     """
 
     def __init__(self, anisette_url: str = DEFAULT_ANISETTE_URL):
@@ -1161,6 +1254,7 @@ class AppleSigner:
         self.auth = AppleAuth(self.anisette)
         self.portal: Optional[DeveloperPortal] = None
         self._private_key = None
+        self.identities = SigningIdentityStore()
 
     def login(self, apple_id: str, password: str) -> bool:
         """
@@ -1229,6 +1323,27 @@ class AppleSigner:
         self.portal = DeveloperPortal(self.auth)
         return True
 
+    def _usable_profile(self, app_id_id: str, cert_der: bytes, udid: str) -> bytes:
+        """The team profile for this app, made anew if Apple hands back one that
+        lacks the certificate or device, or is close to expiring."""
+        profile, profile_id = self.portal.download_provisioning_profile(app_id_id)
+        problem = profile_problem(profile, cert_der, udid)
+        if problem:
+            print(f"[*] Renewing provisioning profile: {problem}")
+            try:
+                if profile_id:
+                    self.portal.delete_provisioning_profile(profile_id)
+            except PortalError as e:
+                # Free profiles cannot be deleted; Apple renews them on download.
+                print(f"[*] Could not delete the old profile: {e}")
+            profile, _ = self.portal.download_provisioning_profile(app_id_id)
+            problem = profile_problem(profile, cert_der, udid)
+        # A short-lived profile still installs. The other problems do not.
+        if problem and problem != "it expires too soon":
+            raise RuntimeError(f"Apple's provisioning profile cannot be used: {problem}. "
+                               "Try the install again in a minute.")
+        return profile
+
     def provision(self, udid: str, bundle_id: str, app_name: str) -> tuple:
         """
         Provision device and app for signing.
@@ -1245,78 +1360,9 @@ class AppleSigner:
         # Register device
         self.portal.register_device(app_name + " Device", udid)
 
-        # Generate key pair + CSR, then request a cert. We only revoke an
-        # existing cert if Apple says we're AT THE LIMIT (free accounts allow
-        # exactly 1 dev cert). On a paid account there's no 1-cert limit, so
-        # revoking unconditionally would needlessly nuke the user's Xcode cert
-        # on every install — avoid that by revoking only on the limit error.
-        self._private_key, csr_pem = self.portal.generate_csr()
-        try:
-            cert_info = self.portal.submit_csr(csr_pem)
-        except Exception as e:
-            msg = str(e).lower()
-            at_limit = ("maximum" in msg or "limit" in msg or "already have"
-                        in msg or "pending" in msg or "7460" in msg)
-            if not at_limit:
-                raise
-            certs = self.portal.list_certificates()
-            if certs:
-                print(f"[!] At certificate limit — revoking {len(certs)} cert(s) and retrying...")
-                for cert in sorted(certs, key=lambda c: c.get("dateCreated", "")):
-                    self.portal.revoke_certificate(cert["serialNumber"])
-            cert_info = self.portal.submit_csr(csr_pem)
-
-        # Decode certContent — may be bytes (DER) or base64 string
-        def _decode_cert(raw):
-            if not raw:
-                return None
-            if isinstance(raw, bytes):
-                return raw
-            if isinstance(raw, str):
-                import base64 as _b64
-                try:
-                    return _b64.b64decode(raw)
-                except Exception:
-                    pass
-            return None
-
-        cert_der = _decode_cert(cert_info.get("certContent"))
-        if os.environ.get("DEBUG_GSA"):
-            print(f"[dbg] submit_csr certContent: {type(cert_info.get('certContent')).__name__}, "
-                  f"len={len(cert_info.get('certContent', b''))}")
-
-        if not cert_der:
-            # fallback: list certs and match by public key
-            import time as _time
-            _time.sleep(1)
-            certs = self.portal.list_certificates()
-            if os.environ.get("DEBUG_GSA"):
-                print(f"[dbg] list_certificates returned {len(certs)} cert(s)")
-            # Try to find the cert that matches our private key
-            from cryptography import x509 as _x509
-            our_pub = self._private_key.public_key().public_bytes(
-                serialization.Encoding.DER,
-                serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
-            for c in reversed(certs):  # newest last
-                raw = _decode_cert(c.get("certContent"))
-                if not raw:
-                    continue
-                try:
-                    loaded = _x509.load_der_x509_certificate(raw)
-                    cpub = loaded.public_key().public_bytes(
-                        serialization.Encoding.DER,
-                        serialization.PublicFormat.SubjectPublicKeyInfo,
-                    )
-                    if cpub == our_pub:
-                        cert_der = raw
-                        print(f"[+] Matched cert by public key")
-                        break
-                except Exception:
-                    pass
-            if not cert_der and certs:
-                cert_der = _decode_cert(certs[-1].get("certContent"))
-                print(f"[!] Using latest cert (no key match found)")
+        # The saved certificate when it is still good, otherwise a new one.
+        self._private_key, cert_der = self.identities.obtain(
+            self.portal)
 
         # Create (or reuse) the App ID — add_app_id falls back to a team-unique
         # identifier when the requested one is taken globally.
@@ -1326,7 +1372,7 @@ class AppleSigner:
             raise Exception(f"Could not find appIdId for {actual_bundle_id}")
 
         # Download provisioning profile
-        profile_bytes = self.portal.download_provisioning_profile(app_id_id)
+        profile_bytes = self._usable_profile(app_id_id, cert_der, udid)
 
         # Export private key as PEM
         private_key_pem = self._private_key.private_bytes(
@@ -1486,7 +1532,8 @@ class AppleSigner:
                 cmd.append(str(path))
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 if r.returncode != 0:
-                    print(f"  [!] codesign {Path(path).name}: {r.stderr.strip()[:120]}")
+                    raise RuntimeError(
+                        f"codesign could not sign {Path(path).name}: {r.stderr.strip()[:300]}")
 
             # Frameworks (no entitlements)
             fw_dir = app_path / "Frameworks"
@@ -1650,6 +1697,15 @@ class AppleSigner:
                     f"could not determine bundle id from {ipa_path} "
                     "(no Payload/*.app/Info.plist with CFBundleIdentifier)"
                 )
+
+        # Each extension needs an App ID and profile of its own, which this does
+        # not do yet. The iPhone would refuse the app after a long wait.
+        with zipfile.ZipFile(ipa_path) as z:
+            if any(".appex/" in n for n in z.namelist()):
+                raise RuntimeError(
+                    "This app includes an extension, such as a widget. Run on iPhone "
+                    "cannot install apps with extensions yet. Ask Botflow to remove "
+                    "the extension, then try again.")
 
         app_name = bundle_id.split(".")[-1] if bundle_id else "App"
 

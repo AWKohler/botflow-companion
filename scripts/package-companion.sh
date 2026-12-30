@@ -90,7 +90,7 @@ fi
   --add-data "$TOOLS/XcodeGen-LICENSE:simulator/tools" \
   --add-data "$ENGINE/simulator/native/orientation.m:simulator/native" \
   --add-data "$ENGINE/simulator/native/notifypost.c:simulator/native" \
-  --hidden-import apple_account --hidden-import device_backend --hidden-import ui \
+  --hidden-import apple_account --hidden-import signing_identity --hidden-import device_backend --hidden-import ui \
   "$ENGINE/companion.py"
 test -x "$ENGINE/dist/botflow-engine" || { echo "engine freeze failed"; exit 1; }
 

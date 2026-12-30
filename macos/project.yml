@@ -12,7 +12,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: Botflow Companion
-        CFBundleShortVersionString: "1.1.0"
+        CFBundleShortVersionString: "1.2.0"
         CFBundleVersion: "2"
         # Menu-bar app: no Dock icon, no main window chrome.
         LSUIElement: true

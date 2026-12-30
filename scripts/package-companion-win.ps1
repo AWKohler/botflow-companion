@@ -39,6 +39,7 @@ Write-Host "==> 2/4  freeze app (PyInstaller --onedir, windowed, tray)"
   --collect-all unicorn `
   --collect-all pystray `
   --hidden-import apple_account `
+  --hidden-import signing_identity `
   --hidden-import device_backend `
   --hidden-import ui `
   --hidden-import companion `
